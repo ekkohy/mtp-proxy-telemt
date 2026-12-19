@@ -311,13 +311,13 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ## 发布物校验值
 
-对应 Release `v1.0.2`（`latest`）。**从这一版起三个下载文件统一加 `mtp-proxy-` 前缀**；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。
+对应 Release `v1.0.3`（`latest`）。**从这一版起三个下载文件统一加 `mtp-proxy-` 前缀**；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。
 
 注意 `mtp-proxy-install.sh` 在清单里只是为了方便你把三个文件一次核对完，**它不能自证**：清单和它来自同一个地方，那一层的信任起点仍然是 TLS 与仓库权限。真要更强保证，就分两步 —— 先只下载 `mtp-proxy-install-bundled.sh`，把它 SHA256 的前几位与 Release 页面上人工显示的值对一眼。
 
 | 资产 | SHA256 | 字节 |
 |---|---|---|
-| `mtp-proxy-install.sh`（一行安装引导器） | `ab4144bd25f8926e6d55a024b8c55d2789b2098836f40d0a897e3e1f2b696aaa` | 6,419 |
+| `mtp-proxy-install.sh`（一行安装引导器） | `389397e814566ffc987be4fb5abe5d64f8027732aefa7a435190ea4d10fc6433` | 6,900 |
 | `mtp-proxy-install-bundled.sh`（单文件安装器） | `0f78a41988fab71ee7cea71ea8d02eda18da46683bb9477aec2d9d2d07f10aea` | 29,124,018 |
 | `mtp-proxy-telemt-3.5.17-x86_64-linux-musl-static`（裸二进制） | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` | 20,994,128 |
 
