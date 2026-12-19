@@ -11,8 +11,8 @@
 # 有终端时它会先弹一个管理菜单：1 安装/重新配置、2 卸载、3 改端口、4 改 secret、5 看接入信息。
 # 装完系统里多一个快捷命令，日常不用记路径也不用翻配置文件：
 #
-#   mtp status            运行状态（含监听、健康检查、接入信息三行）
-#   mtp link              只看接入信息三行：链接地址 / 端口 / secret
+#   mtp status            运行状态（含监听、健康检查、接入信息）
+#   mtp link              只看接入信息四行：链接地址 / 服务器 / 端口 / secret
 #   mtp port 9443         改端口（secret 不变）        mtp secret   换 secret
 #   mtp logs / mtp start / mtp stop / mtp restart      mtp uninstall [--purge]
 #

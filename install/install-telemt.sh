@@ -21,7 +21,7 @@
 #  当初独立调过的。所以这两个动作只在配置文件里改那一行，重启并确认监听，起不来就还原备份。
 #
 #  装完多一个快捷命令（--no-helper 关掉）:
-#      mtp status   运行状态     mtp link    接入信息三行
+#      mtp status   运行状态     mtp link    接入信息（链接地址 / 服务器 / 端口 / secret）
 #      mtp port N   改端口       mtp secret  换 secret
 #      mtp start|stop|restart|logs           mtp uninstall [--purge]
 #      多实例用 -s 指定：mtp status -s telemt2
@@ -141,7 +141,14 @@ STORED="$SHARE_DIR/install-telemt.sh"
 HELPER="$BIN_DIR/mtp"
 
 # 非 tty（例如 ssh 管道执行）时必须自动采用默认值，否则会卡在 read 上
-[ -t 0 ] || { [ "$YES" = "yes" ] || warn "标准输入不是终端，改用默认值（要自定义请用命令行参数或 --yes）"; YES=yes; }
+# 但「只打印接入信息」这种一个值都不改的动作不该为此警告：以前 `ssh 主机 mtp link` 会冒出
+# 一句「改用默认值」，可它既不改配置也不提问，纯误导（mtp status 恰好把 stderr 吞了才没露出来）
+if [ ! -t 0 ]; then
+  if [ "$YES" != "yes" ] && [ "$ACTION" != "show-info" ]; then
+    warn "标准输入不是终端，改用默认值（要自定义请用命令行参数或 --yes）"
+  fi
+  YES=yes
+fi
 
 ask() {  # ask <变量名> <提示> <默认值> [正则]
   local __v=$1 __q=$2 __d=$3 __re=${4:-} __in __eof
@@ -414,7 +421,7 @@ harden_conf() {  # 原地改完配置后重建归属与权限，并真让服务�
   fi
 }
 
-show_info() {  # 三行接入信息：链接地址 / 端口 / secret
+show_info() {  # 四行接入信息：链接地址 / 服务器 / 端口 / secret
   local host port kv user secret mode link_secret
   host=$(conf_get "$CONF" general.links public_host || true)
   port=$(conf_get "$CONF" server port || true)
@@ -426,6 +433,8 @@ show_info() {  # 三行接入信息：链接地址 / 端口 / secret
   link_secret=$secret
   case "$mode" in secure|secure+classic) link_secret="dd$secret" ;; esac
   printf '  链接地址  tg://proxy?server=%s&port=%s&secret=%s\n' "$host" "$port" "$link_secret"
+  # 服务器/端口/secret 单独成行：手填客户端（不少客户端不认 tg:// 链接，只给三个输入框）
+  printf '  服务器    %s\n' "$host"
   printf '  端口      %s\n' "$port"
   printf '  secret    %s\n' "$link_secret"
   case "$mode" in
@@ -623,8 +632,13 @@ do_uninstall() {
 install_helper() {  # 生成 mtp 快捷命令 + 留一份安装器正文供它调用
   if [ "$MAKE_HELPER" != yes ]; then echo '  按 --no-helper 跳过快捷命令'; return 0; fi
   mkdir -p "$SHARE_DIR" || { warn "创建 $SHARE_DIR 失败，跳过快捷命令"; return 0; }
-  # 留底只存正文（遇到内置负载标记就停）：改端口/换 secret/卸载都不需要那 28MB 二进制
-  if awk '/^# __TELEMT_PAYLOAD_BEGIN__$/{ exit } { print }' "$0" > "$STORED.tmp"; then
+  # 留底只存正文：读到打包时插的「正文结束」标记就停，机器上这份于是与仓库里那份逐字节相同
+  # （哈希能直接对上，审计时不必解释「为什么差几百字节」）。老打包产物没有这个标记，
+  # 退回去按负载标记停，那种情况下尾部会多一个 `exit 0` 收尾块 —— 行为一样，只是哈希不同
+  if awk '/^# __TELEMT_(BODY_END|PAYLOAD_BEGIN)__$/{ exit } { print }' "$0" > "$STORED.tmp"; then
+    if grep -qE '^# __TELEMT_(BODY_END|PAYLOAD_BEGIN|PAYLOAD_END)__$' "$STORED.tmp"; then
+      warn '留底正文里混进了打包标记，说明切割点不对（mtp 仍可用，但请反馈这份安装器）'
+    fi
     chmod 0750 "$STORED.tmp"; mv -f "$STORED.tmp" "$STORED"
     echo "  留底安装器正文 $STORED"
   else
@@ -651,8 +665,8 @@ usage() {
   cat <<'U'
 用法: mtp [-s 服务名] <命令> [参数]
 
-  status              运行状态：active/自启/重启次数/端口/健康检查 + 接入信息三行
-  link                接入信息三行（链接地址 / 端口 / secret）
+  status              运行状态：active/自启/重启次数/端口/健康检查 + 接入信息
+  link                接入信息四行（链接地址 / 服务器 / 端口 / secret）
   port <新端口>       改监听端口（secret 与其它设置不动）
   secret              换新 secret（旧链接作废，会先问你一句）
   start | stop | restart
@@ -803,7 +817,7 @@ menu_pick_action() {
     2) 卸载
     3) 修改端口            （secret 与其它设置不动）
     4) 修改 secret         （端口与其它设置不动）
-    5) 看接入信息          （链接地址 / 端口 / secret）
+    5) 看接入信息          （链接地址 / 服务器 / 端口 / secret）
     0) 退出，不做任何改动
   ----------------------------------------
   运行状态之类的快捷命令：mtp status、mtp link、mtp logs
@@ -1246,7 +1260,7 @@ cat <<EOF
 
   以后常用（快捷命令，装在这台机器上的）:
     mtp status            运行状态 + 接入信息
-    mtp link              只看接入信息这三行
+    mtp link              只看接入信息这四行
     mtp port 9443         改端口（secret 不变）
     mtp secret            换 secret（旧链接作废）
     mtp logs / mtp restart / mtp stop / mtp start

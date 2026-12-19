@@ -52,15 +52,16 @@ curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/m
     2) 卸载
     3) 修改端口            （secret 与其它设置不动）
     4) 修改 secret         （端口与其它设置不动）
-    5) 看接入信息          （链接地址 / 端口 / secret）
+    5) 看接入信息          （链接地址 / 服务器 / 端口 / secret）
     0) 退出，不做任何改动
   ----------------------------------------
 ```
 
-选 1 之后一路回车即可 —— 中括号里是默认值，直接回车就用默认值。结束时接入信息固定分三行打印，抄哪个都行：
+选 1 之后一路回车即可 —— 中括号里是默认值，直接回车就用默认值。结束时接入信息固定分四行打印：整条链接用来一键导入，服务器 / 端口 / secret 三行分开是给「只给三个输入框、不认 tg:// 链接」的客户端手填用的：
 
 ```
   链接地址  tg://proxy?server=1.2.3.4&port=8443&secret=dd……
+  服务器    1.2.3.4
   端口      8443
   secret    dd……
 ```
@@ -110,16 +111,16 @@ cp install/install-telemt.sh telemt-3.5.17-x86_64-linux-musl-static /tmp/
 sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-static
 ```
 
-它会做：弹菜单（非交互时跳过）→ 环境检查（架构、systemd、静态性）→ 收集配置 → 端口占用预检 → 探测 middle-end 可达性 → 写配置（备份旧配置，失败自动回滚）→ 装二进制（先 `install` 到 `.new` 再 `mv`，避免 `ETXTBSY`）→ 装 systemd 单元（含沙箱加固）→ 生成 `mtp` 快捷命令 → 启动并轮询等待端口监听 → TLS 反验 + 健康检查 → 分三行打印接入信息。
+它会做：弹菜单（非交互时跳过）→ 环境检查（架构、systemd、静态性）→ 收集配置 → 端口占用预检 → 探测 middle-end 可达性 → 写配置（备份旧配置，失败自动回滚）→ 装二进制（先 `install` 到 `.new` 再 `mv`，避免 `ETXTBSY`）→ 装 systemd 单元（含沙箱加固）→ 生成 `mtp` 快捷命令 → 启动并轮询等待端口监听 → TLS 反验 + 健康检查 → 分四行打印接入信息。
 
 ## 装完之后：`mtp` 快捷命令
 
-安装会顺手放一个 `/usr/local/bin/mtp`（不想生成用 `--no-helper`）。它自己不实现任何逻辑：改配置的事全部转给安装时留底的那份安装器正文（`/usr/local/share/mtp/install-telemt.sh`，只有正文、不含 28MB 负载），所以配置文件格式只有一处定义，不会出现两边解析不一致。
+安装会顺手放一个 `/usr/local/bin/mtp`（不想生成用 `--no-helper`）。它自己不实现任何逻辑：改配置的事全部转给安装时留底的那份安装器正文（`/usr/local/share/mtp/install-telemt.sh`，与仓库里那份逐字节相同，不含 28MB 负载），所以配置文件格式只有一处定义，不会出现两边解析不一致。
 
 | 命令 | 作用 |
 |---|---|
-| `mtp status` | 状态：active / 开机自启 / 重启次数 / 端口是否在听 / 健康检查，末尾附三行接入信息 |
-| `mtp link` | 只要那三行：链接地址 / 端口 / secret |
+| `mtp status` | 状态：active / 开机自启 / 重启次数 / 端口是否在听 / 健康检查，末尾附四行接入信息 |
+| `mtp link` | 只要那四行：链接地址 / 服务器 / 端口 / secret |
 | `mtp port <新端口>` | 只改端口。secret、限速、配额、模式一律不动；改完重启并确认新端口在听 |
 | `mtp secret` | 只换 secret（会先确认一次，旧链接就此作废），端口与限速不动 |
 | `mtp logs` | `journalctl -u <服务> -n 50 -f` |
@@ -168,7 +169,7 @@ sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-s
 |---|---|
 | `--change-port <端口>` | 只改 `[server] port` 那一行，其余配置原样保留；重启后确认新端口在听，起不来自动回滚 |
 | `--rotate-secret` | 只换 `[access.users]` 里那一条 secret（配置里有多条用户时拒绝自动改，让你手工编辑） |
-| `--show-info` | 只从现有配置里打印三行接入信息，不改动任何东西 |
+| `--show-info` | 只从现有配置里打印接入信息（链接地址 / 服务器 / 端口 / secret），不改动任何东西 |
 | `--uninstall` | 卸载。交互模式会确认一次；非交互必须再带下面两个之一 |
 | `--purge` | 配合 `--uninstall`：连配置（含 secret）、数据目录、二进制、服务账号一起删 |
 | `--keep-data` | 配合 `--uninstall`：只停服务、删单元与 `mtp`，保留配置、数据、二进制、账号 |
@@ -370,14 +371,14 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ## 发布物校验值
 
-对应 Release `v1.0.6`（`latest`）。三个下载文件统一 `mtp-proxy-` 前缀；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。裸二进制自 v1.0.0 起未变（仍是上游 telemt 3.5.17 未修改源码的产物），v1.0.6 变的仍是脚本：只有 `netstat`、没有 `ss` 的机器上端口监听判断被修正（详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md)）。
+对应 Release `v1.0.7`（`latest`）。三个下载文件统一 `mtp-proxy-` 前缀；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。裸二进制自 v1.0.0 起未变（仍是上游 telemt 3.5.17 未修改源码的产物），v1.0.7 变的仍是脚本：装完机器上留底的那份安装器现在与仓库这份逐字节相同，接入信息多一行「服务器」（详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md)）。
 
 注意 `mtp-proxy-install.sh` 在清单里只是为了方便你把三个文件一次核对完，**它不能自证**：清单和它来自同一个地方，那一层的信任起点仍然是 TLS 与仓库权限。真要更强保证，就分两步 —— 先只下载 `mtp-proxy-install-bundled.sh`，把它 SHA256 的前几位与 Release 页面上人工显示的值对一眼。
 
 | 资产 | SHA256 | 字节 |
 |---|---|---|
-| `mtp-proxy-install.sh`（一行安装引导器） | `957f5798a02e96714620cd944662818ebcd44658b50c2bd2f589840ee06cb3b5` | 8,036 |
-| `mtp-proxy-install-bundled.sh`（单文件安装器） | `88fe100ee2ac70c35b16d7bec46f3c372a2d8d3aea4c895109890bf793dfac96` | 29,155,821 |
+| `mtp-proxy-install.sh`（一行安装引导器） | `8c9c8ddc598fdc37a28bd3ec9c6a99133cedd43cb44db529f006fb7daa7d261e` | 8,042 |
+| `mtp-proxy-install-bundled.sh`（单文件安装器） | `d79cea00dcbd81baa5cf3fade1524a43e8a7cf6ea270d2eed38145daba2d99e6` | 29,156,891 |
 | `mtp-proxy-telemt-3.5.17-x86_64-linux-musl-static`（裸二进制） | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` | 20,994,128 |
 
 校验值随每次发布重算。若你手上的文件哈希与这张表不符，先确认自己下载的是哪个 Release：`latest` 会指向最新版，而旧版本的文件仍可通过 `releases/download/v1.0.0/...` 取到，两者哈希不同。
@@ -401,7 +402,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 | `mtp` 报「本机有 N 个实例」 | 本机装了多个实例，它不肯猜。`mtp status -s <服务名>`，或 `export MTP_SERVICE=<服务名>` |
 | `mtp` 报「找不到留底的安装器」 | `/usr/local/share/mtp/install-telemt.sh` 被删了（留底不含二进制，所以也别拿它当安装器用）。用 README 那一行安装命令重装，装完会自动补回来 |
 | `mtp port` 报「已被别的进程占用」/「与控制 API 撞了」 | 它按约定不动别人的端口，配置一个字节都没改。换一个端口，或先 `--api-port` 把 API 挪开 |
-| 换了端口，客户端连不上 | `mtp link` 取新的三行，客户端里的旧端口要改掉；云主机安全组也要放行新端口（`mtp port` 结束时提醒过这一步） |
+| 换了端口，客户端连不上 | `mtp link` 取新的四行，客户端里的旧端口要改掉；云主机安全组也要放行新端口（`mtp port` 结束时提醒过这一步） |
 | `[general.modes]` 三项全 false | 这个端口不接受任何客户端，安装器会检出并报错 |
 | `journalctl` 里握手日志有 `proto=Secure tls=false` | 这就是期望状态 |
 
@@ -422,9 +423,12 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 - **一行安装**：`curl -fsSL ... | sudo bash` 在真 pty 下跑通（提问仍接回终端，引导式流程不破），SHA256 校验实际生效 —— 把资产截断 1000 字节后引导器非零退出**且不进安装器**，清单里改了资产名会明确报不一致，失败路径同样不留临时目录
 - **任意端口**：安装时自定义端口（配置、监听、接入链接三处一致）；同一实例重跑换端口后旧端口立即释放；`--api-port 0` 关控制 API；`--port 443` 低位端口按需加 `CAP_NET_BIND_SERVICE` 且服务非 root 运行
 - **重配置不换 secret**：换端口重跑后配置里的 secret 与接入链接逐字节不变；`--new-secret` 才换，且明确警告旧链接失效
-- **管理菜单与 `mtp` 快捷命令**（122 项断言，隔离前缀 + 独立服务名）：菜单在真 pty 下弹出、选项齐全、非法输入要求重输、EOF 取默认不卡死、选 0 与卸载回答 `n` 都零改动；`mtp status`（含 `NRestarts`、端口监听、健康检查、三行信息）、`mtp link` 与安装时逐字节一致、`mtp port` 改完旧端口释放且 secret/限速/配额一字未动、`mtp secret` 换完端口与限速不变、端口被占或与 API 撞车时拒绝且配置一字未动、服务起不来时自动回滚并重建 `0640 root:<账号>`、`--purge` 与 `--keep-data` 两条卸载路径各按约定删/留、非交互不带确认参数时拒绝卸载、多实例时 `-s` 必填且卸载只删自己的实例、最后一个实例卸载才删 `mtp` 与留底目录；静态性自检用动态链接的 ELF 反验（必须报「动态依赖」并拒绝，一个文件都不落盘）
+- **管理菜单与 `mtp` 快捷命令**（127 项断言，隔离前缀 + 独立服务名）：菜单在真 pty 下弹出、选项齐全、非法输入要求重输、EOF 取默认不卡死、选 0 与卸载回答 `n` 都零改动；`mtp status`（含 `NRestarts`、端口监听、健康检查、四行信息）、`mtp link` 与安装时逐字节一致、`mtp port` 改完旧端口释放且 secret/限速/配额一字未动、`mtp secret` 换完端口与限速不变、端口被占或与 API 撞车时拒绝且配置一字未动、服务起不来时自动回滚并重建 `0640 root:<账号>`、`--purge` 与 `--keep-data` 两条卸载路径各按约定删/留、非交互不带确认参数时拒绝卸载、多实例时 `-s` 必填且卸载只删自己的实例、最后一个实例卸载才删 `mtp` 与留底目录；静态性自检用动态链接的 ELF 反验（必须报「动态依赖」并拒绝，一个文件都不落盘）
 - **目标机缺工具时的降级**（`test-noss.sh`：41 项断言。用 `unshare -m` 把 `/usr/bin` 换成一份「少了 `ss` 的软链视图」，模拟 Alpine 那种默认没有 iproute2 的机器，宿主的 `/usr/bin` 一个字节不动）：判定矩阵三态逐格验（在听 / 确定没在听 / 说不准）、没有 `ss` 时改走 `netstat`、再没有就真连一次 TCP、netstat 的端口匹配不被 `20991` 误命中成 `2099`、`netstat` 命中行排在前而后面还慢慢吐几十行时仍认得出在听（这里曾被 `grep -q` 提前关管道引发的 SIGPIPE 判成「没在听」）、只有这种啰嗦 `netstat` 时 `mtp status` 也说「监听: 是」；在这种机器上一次安装**不被误判成启动超时、不回滚**，`mtp status` 显示「未知」而不是「否」，`mtp port` 照样改得动
 - **卸载不留空壳**：`--purge` 把 `--prefix` 下剩下的空目录一并收掉，`/opt/x` 整个消失；只拆服务的 `--keep-data` 则一个目录都不多删
+- **机器上留底那份安装器与仓库正文整文件逐字节相同**（v1.0.7 起）：不是靠文档解释差额，而是打包器自检 —— 用安装器同一条切法从产物里切回正文，与源脚本 `cmp` 不同就不产出文件；安装后再从装好的实例里取那份副本比 `sha256`，并断言里面没有残留的整行打包标记
+- **接入信息四行**：`链接地址` / `服务器` / `端口` / `secret` 各占一行且值与配置一致，`mtp status`、`mtp link`、装完打印三处取同一段代码；`链接地址` 那行与上一版逐字节相同，一键导入不受影响
+- **只读命令在非终端下不写 stderr**：`mtp link` 在管道里跑（`ssh 主机 mtp link` 的等价场景）退出 0 且 stderr 一个字节都没有，不再冒「改用默认值」那句假警告
 
 **未实测**：
 
@@ -442,7 +446,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ```
 build/build-telemt.sh        构建静态二进制（含静态性三重验证）
-mtp-proxy-install.sh           一行安装引导器（下载 + SHA256 校验 + 交回终端）
+mtp-proxy-install.sh         一行安装引导器（下载 + SHA256 校验 + 交回终端）
 install/install-telemt.sh    引导式安装器（交互 / 非交互）
 install/pack-install.sh      把二进制塞进安装器，产出单文件版
 install/deploy-telemt.sh     对已有实例做重部署的窄路径

@@ -17,6 +17,10 @@ if grep -q '^# __TELEMT_PAYLOAD_BEGIN__$' "$SRC"; then
   echo "$SRC 已经带负载了，请用它打包前的源脚本" >&2
   exit 1
 fi
+if grep -q '^# __TELEMT_BODY_END__$' "$SRC"; then
+  echo "$SRC 已经带正文结束标记了，请用它打包前的源脚本" >&2
+  exit 1
+fi
 
 bash -n "$SRC" || { echo '源脚本语法有问题，先修它' >&2; exit 1; }
 SRC_SHA=$(sha256sum "$SRC" | cut -d' ' -f1)
@@ -24,6 +28,9 @@ BIN_SHA=$(sha256sum "$BIN" | cut -d' ' -f1)
 
 cp "$SRC" "$OUT"
 {
+  # 正文结束标记：安装器留底时读到这一行就停，机器上留的那份于是与仓库里这份逐字节相同。
+  # 标记之后才是 `exit 0` 与 base64 负载 —— 那些是打包产物才该有的东西，不该混进留底
+  echo '# __TELEMT_BODY_END__'
   echo ''
   echo '# ========================================================================'
   echo '# 单文件模式：脚本正文到此结束，下面 base64 负载之前先 exit 0，'
@@ -59,6 +66,18 @@ fi
 SRC_BYTES=$(stat -Lc '%s' "$SRC")
 cmp -n "$SRC_BYTES" "$SRC" "$OUT" || { echo '注意：产物正文与源脚本不一致，检查打包逻辑' >&2; rm -f "$OUT"; exit 1; }
 echo '正文逐字节一致'
+
+# 校验四：安装器留底用的就是这条 awk（读到正文结束标记就停）。在打包机上先按同样的切法切一次，
+# 结果必须与源脚本逐字节相同 —— 这样"装完机器上那份的哈希 == 仓库里那份"是机器保证，不靠人记
+TMP2=$(mktemp)
+awk '/^# __TELEMT_(BODY_END|PAYLOAD_BEGIN)__$/{ exit } { print }' "$OUT" > "$TMP2"
+if ! cmp -s "$TMP2" "$SRC"; then
+  rm -f "$TMP2" "$OUT"
+  echo '留底切法切不回源脚本（正文结束标记不对），已删除产物' >&2
+  exit 1
+fi
+rm -f "$TMP2"
+echo '留底切法可复现源脚本（装完机器上那份与仓库这份逐字节相同）'
 
 echo "完成: $OUT ($(du -h "$OUT" | cut -f1))"
 echo "  正文 SHA256 $SRC_SHA"
