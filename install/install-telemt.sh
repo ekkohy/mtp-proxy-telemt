@@ -2,12 +2,29 @@
 # ============================================================================
 #  telemt 引导式安装脚本 —— 无 TLS 模式（Secure / Classic 混淆）
 #
-#  交互模式（直接跑，一路回车即可）:
+#  交互模式（直接跑，先弹菜单：安装 / 卸载 / 改端口 / 改 secret / 看接入信息）:
 #      sudo bash install-telemt.sh
-#  非交互（预设值跳过提问，适合批量/CI）:
+#  非交互（给了 --yes 或 stdin 不是终端就不弹菜单，直接按参数走，旧行为不变）:
 #      sudo bash install-telemt.sh --yes --port 8443 --mode secure
 #      sudo bash install-telemt.sh --port 9443 --public-host proxy.example.com \
 #           --quota-gb 200 --max-ips 5
+#
+#  四个动作互斥，不给就是安装（给了就不弹菜单）:
+#      （默认）             安装 / 重新配置
+#      --uninstall          卸载。默认全删：单元、二进制、配置、数据、服务账号、mtp 命令
+#                           非交互必须再带 --purge 才真删；只拆服务、留配置与数据用 --keep-data
+#      --change-port <端口> 只改监听端口，secret 与其它设置原样保留
+#      --rotate-secret      只换 secret，端口与其它设置原样保留（旧链接作废）
+#      --show-info          只打印接入信息，不改动任何东西
+#
+#  改端口/改 secret 不重跑整套安装：安装会按脚本默认值重写限速、配额、模式，而这些是
+#  当初独立调过的。所以这两个动作只在配置文件里改那一行，重启并确认监听，起不来就还原备份。
+#
+#  装完多一个快捷命令（--no-helper 关掉）:
+#      mtp status   运行状态     mtp link    接入信息三行
+#      mtp port N   改端口       mtp secret  换 secret
+#      mtp start|stop|restart|logs           mtp uninstall [--purge]
+#      多实例用 -s 指定：mtp status -s telemt2
 #
 #  二进制来源，按优先级：--binary 指定 → 脚本内置（自解压）→ 脚本同目录找
 #
@@ -21,6 +38,7 @@ set -uo pipefail
 
 SERVICE=telemt
 RUN_USER=''          # 默认等于服务名（见参数解析后）：隔离实例应各用自己的账号
+RUN_USER_GIVEN=no    # 命令行是否显式给了 --run-user（改端口/换 secret 时决定要不要跟单元里的值对齐）
 PREFIX=/
 BIN_SRC=GUESS
 PORT=8443
@@ -44,6 +62,13 @@ ASSUME_NO=yes
 DRY=no
 YES=no
 STOP_FIRST=no
+# 动作：'' 表示未定（交互式弹菜单，非交互按 install），其余见文件头
+ACTION=''
+NEW_PORT=''
+PURGE=no               # 卸载：非交互时必须显式给出才真删配置/数据
+KEEP_DATA=no           # 卸载：只拆服务，保留配置与数据
+MAKE_HELPER=yes        # 是否生成 mtp 快捷命令
+HELPER_MARK='# mtp-proxy 快捷命令（由 install-telemt.sh 生成，别手改）'
 # 限制段的幂等标记：与 ops/apply-limits.sh 的 MARK 必须逐字一致（见写配置处的注释）
 LIMIT_MARK='# ==== 使用限制（apply-limits） ===='
 
@@ -51,6 +76,7 @@ C_G='\033[1;36m'; C_R='\033[1;31m'; C_Y='\033[1;33m'; C_0='\033[0m'
 log()  { printf "\n${C_G}==> %s${C_0}\n" "$*"; }
 warn() { printf "${C_Y}警告: %s${C_0}\n" "$*" >&2; }
 die()  { printf "${C_R}错误: %s${C_0}\n" "$*" >&2; exit 1; }
+die_two_actions() { die "只能选一个动作（--uninstall / --change-port / --rotate-secret / --show-info 互斥）"; }
 
 # ---------------------------------------------------------------- 参数解析 --
 while [ $# -gt 0 ]; do
@@ -61,7 +87,7 @@ while [ $# -gt 0 ]; do
     --listen)      LISTEN_IP=${2:?}; shift ;;
     --mode)        MODE=${2:?}; shift ;;
     --user)        USERNAME=${2:?}; shift ;;
-    --run-user)    RUN_USER=${2:?}; shift ;;
+    --run-user)    RUN_USER=${2:?}; shift; RUN_USER_GIVEN=yes ;;
     --secret)      SECRET=${2:?}; shift ;;
     --new-secret)  NEW_SECRET=yes; SECRET=auto; shift ;;
     --public-host) PUBLIC_HOST=${2:?}; shift ;;
@@ -78,6 +104,13 @@ while [ $# -gt 0 ]; do
     --prefix)      PREFIX=${2:?}; shift ;;
     --service)     SERVICE=${2:?}; shift ;;
     --dry-run)     DRY=yes ;;
+    --uninstall)     [ -z "$ACTION" ] || die_two_actions; ACTION=uninstall ;;
+    --purge)       PURGE=yes ;;
+    --keep-data)   KEEP_DATA=yes ;;
+    --change-port) [ -z "$ACTION" ] || die_two_actions; ACTION=change-port; NEW_PORT=${2:?--change-port 需要端口}; shift ;;
+    --rotate-secret) [ -z "$ACTION" ] || die_two_actions; ACTION=rotate-secret ;;
+    --show-info)     [ -z "$ACTION" ] || die_two_actions; ACTION=show-info ;;
+    --no-helper)   MAKE_HELPER=no ;;
     -h|--help)     sed -n '2,/^# ==/p' "$0"; exit 0 ;;
     *) die "未知参数: $1（--help 看用法）" ;;
   esac
@@ -100,6 +133,12 @@ DATA_DIR="$PREFIX/var/lib/$SERVICE"
 BIN_DIR="$PREFIX/usr/local/bin"
 BIN="$BIN_DIR/$SERVICE"
 UNIT="/etc/systemd/system/$SERVICE.service"
+# 快捷命令 mtp 要用的东西：留一份去掉内置负载的安装器正文（改端口/改 secret/卸载都用得着，
+# 而且不需要再解出 28MB 二进制），外加一份本前缀下的实例清单，供多实例时 -s 选择
+SHARE_DIR="$PREFIX/usr/local/share/mtp"
+REGISTRY="$SHARE_DIR/services"
+STORED="$SHARE_DIR/install-telemt.sh"
+HELPER="$BIN_DIR/mtp"
 
 # 非 tty（例如 ssh 管道执行）时必须自动采用默认值，否则会卡在 read 上
 [ -t 0 ] || { [ "$YES" = "yes" ] || warn "标准输入不是终端，改用默认值（要自定义请用命令行参数或 --yes）"; YES=yes; }
@@ -191,8 +230,497 @@ check_binary() {
   fi
 }
 
-# ---------------------------------------------------------------- 预检查 --
+# ------------------------------------------------- 读现有配置的现值（动作共用）--
+# 改端口/改 secret/看接入信息都以"配置文件里现在写的值"为准，绝不拿脚本默认值去猜：
+# 限速、配额、模式这些是当初独立调过的，用默认值重新生成会把它们悄悄抹平。
+conf_get() {  # conf_get <文件> <表名> <键> → 值（去掉引号）；找不到时退出码非 0
+  awk -v want="$2" -v key="$3" '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[/ { t = $0; gsub(/[[:space:]\[\]]/, "", t); in_t = (t == want); next }
+    in_t && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+      v = $0
+      sub(/^[^=]*=[[:space:]]*/, "", v)
+      sub(/[[:space:]]*(#.*)?$/, "", v)
+      gsub(/^"|"$/, "", v)
+      print v; found = 1; exit
+    }
+    END { exit !found }
+  ' "$1" 2>/dev/null
+}
+
+conf_first_user() {  # 打印 [access.users] 里第一条：名字<TAB>secret
+  awk '
+    /^[[:space:]]*\[access\.users\][[:space:]]*$/ { in_u = 1; next }
+    /^[[:space:]]*\[/ { in_u = 0; next }
+    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ {
+      u = $0; sub(/[[:space:]]*=.*$/, "", u); gsub(/[[:space:]]/, "", u)
+      if (match($0, /[0-9a-f]{32}/)) { print u "\t" substr($0, RSTART, RLENGTH); exit }
+    }' "$1" 2>/dev/null
+}
+
+conf_user_count() {  # [access.users] 里有几条
+  awk '
+    /^[[:space:]]*\[access\.users\][[:space:]]*$/ { in_u = 1; next }
+    /^[[:space:]]*\[/ { in_u = 0; next }
+    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ { n++ }
+    END { print n + 0 }' "$1" 2>/dev/null
+}
+
+mode_from_conf() {  # 把 modes 表折回模式名，用来决定链接里的 dd 前缀
+  local c s
+  c=$(conf_get "$1" general.modes classic || true)
+  s=$(conf_get "$1" general.modes secure || true)
+  case "$c/$s" in
+    false/true) echo secure ;;
+    true/true)  echo 'secure+classic' ;;
+    true/false) echo classic ;;
+    *)          echo 自定义 ;;
+  esac
+}
+
+unit_run_user() { [ -f "$UNIT" ] && sed -n 's/^User=//p' "$UNIT" | head -1; }
+
+restore_bak() {  # 把配置还原成备份的内容，并用它重启一次（动作失败时兜底）
+  local bak=$1
+  if [ -z "$bak" ] || [ ! -f "$bak" ]; then echo "没有备份可还原（原配置未被覆盖）"; return 0; fi
+  cp -a "$bak" "$CONF" || die "还原 $bak 失败，手工检查 $CONF"
+  # cp -a 会把备份自己的 0600 root:root 一并带过来，那样服务用户读不到配置：
+  # "回滚成功"就变成"服务永久起不来"。权限必须按安装时的约定重建。
+  chown "root:$RUN_USER" "$CONF" 2>/dev/null || true
+  chmod 0640 "$CONF" 2>/dev/null || true
+  echo "  配置权限已按约定重建：$(stat -c'%a %U:%G' "$CONF" 2>/dev/null)"
+  systemctl restart "$SERVICE" >/dev/null 2>&1 || true
+  echo "已还原成改动前的配置并重启"
+}
+
+restart_verified() {  # restart_verified <要监听端口> <备份路径> —— 起不来就还原并退出
+  local want=$1 bak=$2 up=no i nr
+  systemctl stop "$SERVICE" 2>/dev/null || true
+  sleep 1
+  systemctl restart "$SERVICE" || { restore_bak "$bak"; die "systemctl restart $SERVICE 失败"; }
+  for i in $(seq 1 90); do
+    ss -Htln "( sport = :$want )" 2>/dev/null | grep -q ":$want " && { up=yes; break; }
+    sleep 1
+  done
+  if [ "$up" != yes ]; then
+    journalctl --no-pager -u "$SERVICE" --lines=25 >&2 || true
+    restore_bak "$bak"
+    die "$want 端口 90 秒内没起来：改动已撤销，服务回到改动前的状态"
+  fi
+  sleep 2
+  nr=$(systemctl show "$SERVICE" -p NRestarts --value)
+  [ "$nr" = 0 ] || warn "NRestarts=$nr：服务在反复重启，看一眼 journalctl -u $SERVICE"
+  echo "监听正常（端口 $want）"
+}
+
+backup_conf() {  # 打印备份路径
+  local b="$CONF.bak.$(date +%s)"
+  [ -f "$CONF" ] || return 0
+  cp -a "$CONF" "$b" || die "备份 $CONF 失败"
+  chmod 0600 "$b"
+  printf '%s' "$b"
+}
+
+require_installed() {
+  [ -f "$CONF" ] || die "找不到 $CONF：这个实例还没装。要新装就用菜单 1（或去掉动作参数）"
+  if [ "$RUN_USER_GIVEN" != yes ]; then
+    # 单元里写的是谁就以谁为准：--run-user 当初可能给过别的名字
+    local u
+    u=$(unit_run_user || true)
+    [ -n "$u" ] && RUN_USER=$u
+  fi
+}
+
+harden_conf() {  # 原地改完配置后重建归属与权限，并真让服务用户试读一次
+  chown "root:$RUN_USER" "$CONF" || die "chown root:$RUN_USER $CONF 失败（组存在吗？）"
+  chmod 0640 "$CONF" || die "chmod 0640 $CONF 失败"
+  local own mode
+  own=$(stat -Lc '%U:%G' "$CONF"); mode=$(stat -Lc '%a' "$CONF")
+  [ "$own" = "root:$RUN_USER" ] && [ "$mode" = "640" ] \
+    || die "配置权限是 $mode $own，期望 640 root:$RUN_USER"
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$RUN_USER" -- test -r "$CONF" 2>/dev/null \
+      || die "服务用户 $RUN_USER 实际读不到 $CONF，别继续"
+  fi
+}
+
+show_info() {  # 三行接入信息：链接地址 / 端口 / secret
+  local host port kv user secret mode link_secret
+  host=$(conf_get "$CONF" general.links public_host || true)
+  port=$(conf_get "$CONF" server port || true)
+  kv=$(conf_first_user "$CONF")
+  user=$(printf '%s' "$kv" | cut -f1); secret=$(printf '%s' "$kv" | cut -f2)
+  [ -n "$secret" ] || die "读不出 $CONF 里的 secret（[access.users] 被手工改过？）"
+  [ -n "$host" ] || host=$(hostname -I 2>/dev/null | awk '{print $1}')
+  mode=$(mode_from_conf "$CONF")
+  link_secret=$secret
+  case "$mode" in secure|secure+classic) link_secret="dd$secret" ;; esac
+  printf '  链接地址  tg://proxy?server=%s&port=%s&secret=%s\n' "$host" "$port" "$link_secret"
+  printf '  端口      %s\n' "$port"
+  printf '  secret    %s\n' "$link_secret"
+  case "$mode" in
+    secure+classic) printf '            （classic 客户端也可以用裸 %s）\n' "$secret" ;;
+    classic)        printf '            （classic 模式：secret 就是裸值，不加 dd 前缀）\n' ;;
+    自定义)         printf '            （modes 表被手工改过，链接前缀按 telemt 实际规则为准）\n' ;;
+  esac
+  INFO_HOST=$host; INFO_PORT=$port; INFO_SECRET=$link_secret; INFO_MODE=$mode
+}
+
+do_change_port() {
+  require_installed
+  local cur api_listen api_port bak
+  cur=$(conf_get "$CONF" server port || true)
+  [ -n "$cur" ] || die "读不出 $CONF 里的端口（[server] 表被手工改过？）"
+  [ -n "$NEW_PORT" ] || ask NEW_PORT '新端口' "$cur" '^[0-9]{2,5}$'
+  printf '%s' "$NEW_PORT" | grep -Eq '^[0-9]{1,5}$' || die "端口要是数字: $NEW_PORT"
+  [ "$NEW_PORT" -ge 1 ] && [ "$NEW_PORT" -le 65534 ] || die '端口范围 1-65534'
+  if [ "$NEW_PORT" = "$cur" ]; then
+    echo "端口本来就是 $NEW_PORT，什么都没改"
+    show_info; exit 0
+  fi
+  api_listen=$(conf_get "$CONF" server.api listen || true)
+  api_port=${api_listen##*:}
+  [ "$api_port" = "$NEW_PORT" ] && die "新端口 $NEW_PORT 与控制 API 撞了（API 在 $api_listen），换一个端口或先挪开 API"
+  if ss -Htln "( sport = :$NEW_PORT )" 2>/dev/null | grep -q ":$NEW_PORT "; then
+    ss -Htlnp "( sport = :$NEW_PORT )" 2>/dev/null | head -2 >&2
+    die "端口 $NEW_PORT 已被别的进程占用：换一个，别抢"
+  fi
+  log "改端口 $cur -> $NEW_PORT（只动 [server] 里那一行，secret 与限速/配额原样保留）"
+  bak=$(backup_conf)
+  # 低位端口要 CAP_NET_BIND_SERVICE，挪到高位就该收回。这两行是本脚本生成的，改它安全
+  if [ -f "$UNIT" ] && grep -q '^CapabilityBoundingSet=' "$UNIT"; then
+    if [ "$NEW_PORT" -lt 1024 ]; then
+      sed -i -E 's|^CapabilityBoundingSet=.*|CapabilityBoundingSet=CAP_NET_BIND_SERVICE|; s|^AmbientCapabilities=.*|AmbientCapabilities=CAP_NET_BIND_SERVICE|' "$UNIT"
+      echo "  端口 $NEW_PORT 是低位端口，已给服务加 CAP_NET_BIND_SERVICE"
+    else
+      sed -i -E 's|^CapabilityBoundingSet=.*|CapabilityBoundingSet=|; s|^AmbientCapabilities=.*|AmbientCapabilities=|' "$UNIT"
+      echo "  端口 $NEW_PORT 是高位端口，已收回 CAP_NET_BIND_SERVICE"
+    fi
+    systemctl daemon-reload
+  fi
+  awk -v want="$NEW_PORT" '
+    /^[[:space:]]*#/ { print; next }
+    /^[[:space:]]*\[/ { t = $0; gsub(/[[:space:]\[\]]/, "", t); in_t = (t == "server"); print; next }
+    in_t && /^[[:space:]]*port[[:space:]]*=/ { print "port = " want; changed = 1; next }
+    { print }
+    END { exit !changed }
+  ' "$CONF" > "$CONF.tmp" || { rm -f "$CONF.tmp"; restore_bak "$bak"; die '改写端口失败（没找到 [server] 里的 port）'; }
+  mv -f "$CONF.tmp" "$CONF" || { restore_bak "$bak"; die '写回配置失败'; }
+  harden_conf
+  restart_verified "$NEW_PORT" "$bak"
+  log '接入信息（客户端要更新的就是这一份）'
+  show_info
+  echo
+  echo "  云主机记得在安全组放行 $NEW_PORT/tcp，并关掉旧端口 $cur 的放行"
+  echo "  回滚：mtp port $cur"
+}
+
+do_rotate_secret() {
+  require_installed
+  local n new bak cur
+  n=$(conf_user_count "$CONF")
+  [ "$n" = 1 ] || die "配置里有 $n 条用户，不敢自动换：请手工编辑 $CONF 的 [access.users]"
+  cur=$(conf_get "$CONF" server port || true)
+  if [ "$YES" != yes ]; then
+    yn GO '换 secret 会让已接入的客户端全部失效（必须重新导入链接），继续？' no
+    [ "${GO:-no}" = yes ] || { echo '已取消，未改动任何东西'; exit 0; }
+  fi
+  new=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  [ "${#new}" = 32 ] || die "随机 secret 长度异常（${#new}）"
+  log '换 secret（端口与限速/配额原样保留）'
+  bak=$(backup_conf)
+  awk -v np="$new" '
+    /^[[:space:]]*\[access\.users\][[:space:]]*$/ { in_u = 1; print; next }
+    /^[[:space:]]*\[/ { in_u = 0; print; next }
+    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ && !done {
+      u = $0; sub(/[[:space:]]*=.*$/, "", u); gsub(/[[:space:]]/, "", u)
+      printf "%s = \"%s\"\n", u, np; done = 1; changed = 1; next
+    }
+    { print }
+    END { exit !changed }
+  ' "$CONF" > "$CONF.tmp" || { rm -f "$CONF.tmp"; restore_bak "$bak"; die '改写 secret 失败'; }
+  mv -f "$CONF.tmp" "$CONF" || { restore_bak "$bak"; die '写回配置失败'; }
+  harden_conf
+  restart_verified "${cur:-$PORT}" "$bak"
+  warn '旧链接已作废，客户端要重新导入下面这条'
+  log '接入信息'
+  show_info
+}
+
+do_uninstall() {
+  local u other keep_helper=no
+  if [ ! -f "$CONF" ] && [ ! -f "$UNIT" ]; then
+    echo "没找到 $CONF 也没找到 $UNIT：这个实例大概已经卸载过了"
+    exit 0
+  fi
+  u=$(unit_run_user || true); [ -n "$u" ] || u=$RUN_USER
+  log '将删除的东西'
+  echo "  服务         $SERVICE（会先 stop + disable）"
+  echo "  单元         $UNIT"
+  if [ "$KEEP_DATA" = yes ]; then
+    echo "  保留         $BIN"
+    echo "  保留         $CONF_DIR（含 secret）与 $DATA_DIR"
+    echo "  保留         服务账号 $u"
+  else
+    echo "  二进制       $BIN"
+    echo "  配置         $CONF_DIR（含 secret 与所有 .bak 备份，删了就找不回来）"
+    echo "  数据         $DATA_DIR（配额/统计快照）"
+    echo "  服务账号     $u（别的服务在用它则保留）"
+  fi
+  echo "  快捷命令     $HELPER 与 $SHARE_DIR（没有其它实例时才删）"
+  if [ "$YES" != yes ]; then
+    yn GO '确认卸载？' no
+    [ "${GO:-no}" = yes ] || { echo '已取消，未改动任何东西'; exit 0; }
+  elif [ "$PURGE" != yes ] && [ "$KEEP_DATA" != yes ]; then
+    die '非交互卸载必须再带一个确认参数：--purge 连配置和数据一起删，--keep-data 只拆服务保留它们'
+  fi
+
+  log '卸载'
+  systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+  systemctl stop "$SERVICE" 2>/dev/null || true
+  pkill -f "$BIN run $CONF" 2>/dev/null || true    # --no-systemd 装的进程没有单元，只能按命令行找
+  rm -f "$UNIT"
+  systemctl daemon-reload 2>/dev/null || true
+  echo "  已停用并删除单元"
+
+  if [ -f "$REGISTRY" ]; then
+    grep -vx "$SERVICE" "$REGISTRY" > "$REGISTRY.tmp" 2>/dev/null || true
+    if [ -s "$REGISTRY.tmp" ]; then
+      mv -f "$REGISTRY.tmp" "$REGISTRY"; keep_helper=yes
+      echo "  还有别的实例注册着，保留 mtp 命令"
+    else
+      rm -f "$REGISTRY" "$REGISTRY.tmp"
+    fi
+  fi
+  if [ "$keep_helper" != yes ]; then
+    if [ -f "$HELPER" ] && grep -qF "$HELPER_MARK" "$HELPER" 2>/dev/null; then
+      rm -f "$HELPER"; echo "  已删除 $HELPER"
+    fi
+    rm -rf "$SHARE_DIR"
+  fi
+
+  if [ "$KEEP_DATA" != yes ]; then
+    rm -rf "$CONF_DIR" "$DATA_DIR"
+    rm -f "$BIN" "/var/log/$SERVICE.out"
+    echo "  已删除配置、数据目录与二进制"
+    if [ -n "$u" ] && [ "$u" != root ] && id "$u" >/dev/null 2>&1; then
+      other=$(grep -rl "^User=$u$" /etc/systemd/system/*.service 2>/dev/null | grep -v "^$UNIT\$" | head -1 || true)
+      if [ -n "$other" ]; then
+        echo "  账号 $u 仍被 $(basename "$other") 使用，保留"
+      else
+        userdel "$u" 2>/dev/null && echo "  已删除服务账号 $u" \
+          || echo "  账号 $u 删除失败（可能属主进程还在），手工清：userdel $u"
+      fi
+    fi
+  else
+    echo "  按 --keep-data 保留了配置与数据：$CONF_DIR、$DATA_DIR"
+  fi
+
+  log '卸载完成'
+  if [ "$keep_helper" = yes ]; then
+    echo "  mtp 命令还在（其它实例仍在用），本实例已从实例清单里摘掉"
+  else
+    echo "  mtp 命令已一并删除"
+  fi
+  echo "  还没删的：$(ls -d "$CONF_DIR" "$DATA_DIR" 2>/dev/null | tr '\n' ' ')"
+}
+
+install_helper() {  # 生成 mtp 快捷命令 + 留一份安装器正文供它调用
+  if [ "$MAKE_HELPER" != yes ]; then echo '  按 --no-helper 跳过快捷命令'; return 0; fi
+  mkdir -p "$SHARE_DIR" || { warn "创建 $SHARE_DIR 失败，跳过快捷命令"; return 0; }
+  # 留底只存正文（遇到内置负载标记就停）：改端口/换 secret/卸载都不需要那 28MB 二进制
+  if awk '/^# __TELEMT_PAYLOAD_BEGIN__$/{ exit } { print }' "$0" > "$STORED.tmp"; then
+    chmod 0750 "$STORED.tmp"; mv -f "$STORED.tmp" "$STORED"
+    echo "  留底安装器正文 $STORED"
+  else
+    rm -f "$STORED.tmp"; warn '留底安装器正文失败，跳过快捷命令'; return 0
+  fi
+  touch "$REGISTRY" && grep -qxF "$SERVICE" "$REGISTRY" || echo "$SERVICE" >> "$REGISTRY"
+  chmod 0644 "$REGISTRY"
+  if [ -f "$HELPER" ] && ! grep -qF "$HELPER_MARK" "$HELPER"; then
+    cp -a "$HELPER" "$HELPER.bak.$(date +%s)"
+    warn "$HELPER 原本是个别的程序，已备份成 $HELPER.bak.*（确认不需要就删掉它）"
+  fi
+  cat > "$HELPER.tmp" <<'HELP'
+#!/usr/bin/env bash
+# mtp-proxy 快捷命令（由 install-telemt.sh 生成，别手改）
+# 自己不重复实现任何逻辑：改配置的事全部转给留底的那份安装器，它才是唯一知道配置格式的代码。
+# 唯一的例外是下面 status 里读 [server.api] 那三行 awk —— 只为顺手给个健康检查，
+# 读不出来也不影响 status 的其余部分。
+set -uo pipefail
+STORED='@@STORED@@'
+REGISTRY='@@REGISTRY@@'
+PREFIX='@@PREFIX@@'
+
+usage() {
+  cat <<'U'
+用法: mtp [-s 服务名] <命令> [参数]
+
+  status              运行状态：active/自启/重启次数/端口/健康检查 + 接入信息三行
+  link                接入信息三行（链接地址 / 端口 / secret）
+  port <新端口>       改监听端口（secret 与其它设置不动）
+  secret              换新 secret（旧链接作废，会先问你一句）
+  start | stop | restart
+  logs                跟随日志（journalctl -u <服务> -n 50 -f）
+  uninstall [--purge] 卸载；--purge 连配置与数据一起删，--keep-data 只拆服务
+
+多个实例时用 -s 指定，例：mtp status -s telemt2（或 export MTP_SERVICE=telemt2）
+装/重装不在这个命令里：请用 README 里的一行安装命令（本机留底的安装器不含二进制）。
+U
+}
+
+[ "$(id -u)" = 0 ] || { echo '需要 root：sudo mtp ...' >&2; exit 1; }
+[ -f "$STORED" ] || { echo "找不到留底的安装器 $STORED。装/重装请用 README 里的一行命令" >&2; exit 1; }
+
+svc=''
+case "${1:-}" in
+  -s|--service) svc=${2:-}; [ -n "$svc" ] || { echo '-s 后面要跟服务名' >&2; exit 1; }; shift 2 ;;
+esac
+svc=${MTP_SERVICE:-$svc}
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+
+if [ -z "$svc" ]; then
+  list=$( [ -f "$REGISTRY" ] && grep . "$REGISTRY" || true )
+  n=$(printf '%s\n' "$list" | grep -c . || true)
+  if [ "$n" = 1 ]; then svc=$list
+  elif [ "$n" = 0 ]; then echo "没有已注册的实例（$REGISTRY 是空的）" >&2; exit 1
+  else
+    echo "本机有 $n 个实例：$(printf '%s ' $list)" >&2
+    echo "用 -s 指定，例如：mtp $cmd -s $(printf '%s' "$list" | head -1)" >&2
+    exit 1
+  fi
+fi
+
+run() { bash "$STORED" --prefix "$PREFIX" --service "$svc" "$@"; }
+
+case "$cmd" in
+  status)
+    api=$(sed -n 's|^ExecStart=.*run \([^ ]*\.toml\).*|\1|p' "/etc/systemd/system/$svc.service" 2>/dev/null | head -1)
+    printf '  服务       %s\n' "$svc"
+    if [ ! -f "/etc/systemd/system/$svc.service" ]; then
+      printf '  状态       没有 systemd 单元（这个实例可能是用 --no-systemd 装的）\n'
+    else
+      printf '  状态       %s\n' "$(systemctl is-active "$svc" 2>/dev/null || true)"
+      printf '  开机自启   %s\n' "$(systemctl is-enabled "$svc" 2>/dev/null || true)"
+      printf '  重启次数   %s（大于 0 就是在崩溃循环）\n' "$(systemctl show "$svc" -p NRestarts --value 2>/dev/null || true)"
+      printf '  启动于     %s\n' "$(systemctl show "$svc" -p ActiveEnterTimestamp --value 2>/dev/null || true)"
+    fi
+    if ! info=$(run --show-info 2>/dev/null) || [ -z "$info" ]; then
+      echo '  接入信息读不出来，原因：' >&2
+      run --show-info >&2 || true
+      exit 1
+    fi
+    port=$(printf '%s\n' "$info" | sed -n 's/^  端口[[:space:]]*//p' | head -1 | tr -d ' ')
+    if [ -n "$port" ]; then
+      printf '  端口       %s  监听: %s\n' "$port" \
+        "$(ss -Htln "( sport = :$port )" 2>/dev/null | grep -q ":$port " && echo 是 || echo 否)"
+    fi
+    if [ -n "${api:-}" ] && [ -f "$api" ]; then
+      a=$(awk '/^[[:space:]]*\[server\.api\]/{f=1;next} /^[[:space:]]*\[/{f=0} f && /^[[:space:]]*listen/{print}' "$api" \
+           | tr -d ' "' | sed 's/^listen=//' | cut -d: -f2)
+      [ -n "$a" ] && printf '  健康检查   %s\n' "$(curl -s --max-time 5 "http://127.0.0.1:$a/v1/health" || echo '取不到（API 可能没开）')"
+    fi
+    printf '\n'
+    printf '%s\n' "$info"
+    ;;
+  link)
+    run --show-info
+    ;;
+  port)
+    [ $# -ge 1 ] || { echo 'mtp port 需要端口号，例：mtp port 9443' >&2; exit 1; }
+    run --change-port "$1"
+    ;;
+  secret)
+    run --rotate-secret
+    ;;
+  start|stop|restart|enable|disable)
+    systemctl "$cmd" "$svc"
+    ;;
+  logs)
+    journalctl -u "$svc" -n 50 -f
+    ;;
+  uninstall)
+    run --uninstall "$@"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "不认识命令: $cmd" >&2
+    usage
+    exit 1
+    ;;
+esac
+HELP
+  # PREFIX 也要烘进命令里：留底安装器默认按 PREFIX=/ 找配置，隔离安装（--prefix /opt/x）的
+  # 实例不带上当初的 prefix 就会被当成"没装过"。留底本身就在该 prefix 下面，所以这里取
+  # 的是当初那次安装的 --prefix 值，天然对得上。
+  sed -e "s|@@STORED@@|$STORED|" -e "s|@@REGISTRY@@|$REGISTRY|" -e "s|@@PREFIX@@|$PREFIX|" "$HELPER.tmp" > "$HELPER.tmp2" \
+    || { rm -f "$HELPER.tmp"; warn '生成快捷命令失败'; return 0; }
+  chmod 0755 "$HELPER.tmp2"
+  mv -f "$HELPER.tmp2" "$HELPER" || { rm -f "$HELPER.tmp" "$HELPER.tmp2"; warn '写入 $HELPER 失败'; return 0; }
+  rm -f "$HELPER.tmp"
+  bash -n "$HELPER" 2>/dev/null || warn "$HELPER 语法检查没通过（bash -n），先别用它"
+  # 这一层是给自己看的：安装脚本没开 set -e，快捷命令这一段出问题不会中断安装，
+  # 所以最后必须显式确认东西真的在，别让用户以为有 mtp 命令。
+  [ -x "$HELPER" ] && [ -f "$STORED" ] \
+    || { warn '快捷命令没能生成（安装本身已完成，但 mtp 命令不可用，原因见上）'; return 0; }
+  echo "  快捷命令 $HELPER（mtp status / mtp link / mtp port <端口> / mtp secret）"
+}
+
+# -------------------------------------------------------------------- 动作 --
 [ "$(id -u)" = "0" ] || die "需要 root（sudo bash $0）"
+
+menu_pick_action() {
+  local in installed='未安装'
+  [ -f "$CONF" ] && installed='已安装'
+  cat <<EOF
+
+  mtp-proxy 管理菜单        实例: $SERVICE（$installed）
+  配置: $CONF
+  ----------------------------------------
+    1) 安装 / 重新配置
+    2) 卸载
+    3) 修改端口            （secret 与其它设置不动）
+    4) 修改 secret         （端口与其它设置不动）
+    5) 看接入信息          （链接地址 / 端口 / secret）
+    0) 退出，不做任何改动
+  ----------------------------------------
+  运行状态之类的快捷命令：mtp status、mtp link、mtp logs
+EOF
+  while :; do
+    printf '选择 [%s]: ' "$( [ "$installed" = 未安装 ] && echo 1 || echo 5 )"
+    in=''; IFS= read -r in || { echo; ACTION=install; return 0; }   # EOF → 取默认，绝不卡死
+    case "${in:-}" in
+      ''|1) ACTION=install; return ;;
+      2)    ACTION=uninstall; return ;;
+      3)    ACTION=change-port; return ;;
+      4)    ACTION=rotate-secret; return ;;
+      5)    ACTION=show-info; return ;;
+      0|q|Q|quit|exit) echo '未做任何改动'; exit 0 ;;
+      *) warn '请输入 1-5 或 0'; continue ;;
+    esac
+  done
+}
+
+resolve_action() {
+  if [ -n "$ACTION" ]; then return 0; fi          # 命令行显式给了动作，不弹菜单
+  if [ "$YES" = yes ]; then ACTION=install; return 0; fi   # --yes 或非终端：按老行为直接安装
+  menu_pick_action
+}
+
+resolve_action
+case "$ACTION" in
+  install)        : ;;
+  uninstall)      do_uninstall; exit 0 ;;
+  change-port)    do_change_port; exit 0 ;;
+  rotate-secret)  do_rotate_secret; exit 0 ;;
+  show-info)      require_installed; show_info; exit 0 ;;
+  *)              die "内部错误：动作名不认识: $ACTION" ;;
+esac
+
+# -------------------------------------------------------- 预检查（仅安装） --
 [ "$(uname -m)" = "x86_64" ] || die "产物是 x86_64，本机是 $(uname -m)，不匹配"
 log "环境检查"
 echo "内核 $(uname -r) / arch $(uname -m)"
@@ -578,23 +1106,27 @@ if [ "$API" = "yes" ]; then
   curl -s --max-time 5 "http://127.0.0.1:$API_PORT/v1/health"; echo
 fi
 
-log '接入信息'
-PREFIX_SECRET=$SECRET
-[ "$MODE" = "secure" ] && PREFIX_SECRET="dd$SECRET"
-[ "$MODE" = "secure+classic" ] && PREFIX_SECRET="dd$SECRET（或裸 $SECRET）"
+install_helper
+
+log '接入信息（直接从写好的配置里读出来的，不是脚本里的变量）'
+show_info
 cat <<EOF
-  服务器:  $PUBLIC_HOST
-  端口:    $PORT
-  模式:    $MODE
 
-  链接:  tg://proxy?server=$PUBLIC_HOST&port=$PORT&secret=$PREFIX_SECRET
-
-  网页版：把 tg://proxy 换成 https://t.me/proxy?
-
+  模式:    $MODE（tls 恒为 false：既不做真 TLS，也不做 fake TLS 外观）
+  网页版:  把上面的 tg://proxy 换成 https://t.me/proxy?
   防火墙: 本机没有 ufw/firewalld/iptables 的话，去云厂商安全组放行 $PORT/tcp
 
-  改端口/限速/模式：重跑同一条命令（换 --port 等参数即可，secret 会自动沿用）
-  日志:   journalctl -u $SERVICE -f
-  健康:   curl -s http://127.0.0.1:$API_PORT/v1/health
-  卸载:   systemctl disable --now $SERVICE && rm $UNIT && systemctl daemon-reload
+  以后常用（快捷命令，装在这台机器上的）:
+    mtp status            运行状态 + 接入信息
+    mtp link              只看接入信息这三行
+    mtp port 9443         改端口（secret 不变）
+    mtp secret            换 secret（旧链接作废）
+    mtp logs / mtp restart / mtp stop / mtp start
+    mtp uninstall         卸载（默认全删，交互会问你一句）
+
+  改限速/配额/模式：重跑那一行安装命令并带对应参数（secret 会自动沿用）
+  手工兜底（万一 mtp 被删了）:
+    日志   journalctl -u $SERVICE -f
+    健康   curl -s http://127.0.0.1:$API_PORT/v1/health
+    卸载   systemctl disable --now $SERVICE && rm $UNIT && systemctl daemon-reload
 EOF

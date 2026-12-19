@@ -8,6 +8,18 @@
 #   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh \
 #     | sudo bash -s -- --port 20123 --down-mbps 30 --max-ips 5
 #
+# 有终端时它会先弹一个管理菜单：1 安装/重新配置、2 卸载、3 改端口、4 改 secret、5 看接入信息。
+# 装完系统里多一个快捷命令，日常不用记路径也不用翻配置文件：
+#
+#   mtp status            运行状态（含监听、健康检查、接入信息三行）
+#   mtp link              只看接入信息三行：链接地址 / 端口 / secret
+#   mtp port 9443         改端口（secret 不变）        mtp secret   换 secret
+#   mtp logs / mtp start / mtp stop / mtp restart      mtp uninstall [--purge]
+#
+# 批量场景不想弹菜单，就带 --yes（其余参数照常）：
+#
+#   curl -fsSL .../mtp-proxy-install.sh | sudo bash -s -- --yes --port 20123
+#
 # 想装指定版本（不跟 latest）：
 #
 #   curl -fsSL .../releases/latest/download/mtp-proxy-install.sh | sudo env TELEMT_TAG=v1.0.2 bash
@@ -41,7 +53,10 @@ for _a in "$@"; do
       echo '常用：--port <端口> --api-port <端口|0> --mode secure|secure+classic|classic'
       echo '      --public-host <地址> --down-mbps N --up-mbps N --max-conns N --max-ips N'
       echo '      --quota-gb N --quota-period monthly|weekly|daily|none --no-limits --new-secret'
-      echo '      --yes 非交互   --dry-run 只看摘要不落盘'
+      echo '      --yes 非交互（不弹菜单）   --dry-run 只看摘要不落盘'
+      echo '动作参数（不给就是安装；给了就不弹菜单）：--uninstall --change-port <端口> --rotate-secret --show-info'
+      echo '卸载：默认全删（单元/二进制/配置/数据/账号/命令），只拆服务保留配置与数据用 --keep-data'
+      echo '装完的日常快捷命令：mtp status｜mtp link｜mtp port <端口>｜mtp secret｜mtp logs｜mtp uninstall'
       exit 0 ;;
   esac
 done
