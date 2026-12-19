@@ -39,10 +39,15 @@ UT=$(grep -Ec '^[[:space:]]*\[access\.users\][[:space:]]*$' "$CONF")
 [ "$UT" = "0" ] && F "配置里没有 [access.users] 表：没有任何可用的接入凭据"
 [ "$UT" -gt 1 ] && F "[access.users] 表头出现 $UT 次，TOML 会当重复表直接解析失败"
 # 只数未注释的行。踩过坑：注释里的示例占位 # me = "0000..." 会被无锚定的 grep 当成 secret
+# 这里不写 "[0-9a-f]{32}"：Debian 12 自带的老 mawk 不认 awk 区间表达式，那条正则在它眼里永远
+# 匹配不上，合法条目会被数成 0。改成先宽松匹配再判长度，各家 awk 一致。
 SEC=$(awk '/^[[:space:]]*\[/ { in_u = ($0 ~ /^[[:space:]]*\[access\.users\][[:space:]]*$/); next }
             /^[[:space:]]*#/ { next }
-            in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ { n++; next }
-            in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/ { bad++ }
+            in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/ {
+              v = $0; sub(/^[^=]*=[[:space:]]*"/, "", v); sub(/"[[:space:]]*$/, "", v)
+              if (v ~ /^[0-9a-fA-F]+$/ && length(v) == 32) n++; else bad++
+              next
+            }
             END { printf "%d %d\n", n + 0, bad + 0 }' "$CONF")
 NSEC=${SEC% *}; NBAD=${SEC#* }
 I "合法 secret 条目: $NSEC，形式不对的条目: $NBAD"
@@ -59,7 +64,11 @@ PROB=$(awk '
     tbl = $0; sub(/^[[:space:]]*\[/, "", tbl); sub(/\][[:space:]]*$/, "", tbl); next
   }
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-  tbl == "access.users" { if ($0 ~ /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"/) users[$1] = 1; next }
+  tbl == "access.users" {
+    v = $0; sub(/^[^=]*=[[:space:]]*"/, "", v); sub(/"[[:space:]]*$/, "", v)
+    if (v ~ /^[0-9a-fA-F]+$/ && length(v) == 32) { k = $0; sub(/[[:space:]]*=.*$/, "", k); gsub(/[[:space:]]/, "", k); users[k] = 1 }
+    next
+  }
   tbl == "access.user_data_quota"      { quota[$1] = $3 + 0; ref[$1] = tbl; next }
   tbl == "access.user_quota_periods"   { per[$1] = 1;        ref[$1] = tbl; next }
   tbl == "access.user_max_tcp_conns"   { ref[$1] = tbl; next }

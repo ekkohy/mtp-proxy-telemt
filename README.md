@@ -371,14 +371,14 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ## 发布物校验值
 
-对应 Release `v1.0.7`（`latest`）。三个下载文件统一 `mtp-proxy-` 前缀；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。裸二进制自 v1.0.0 起未变（仍是上游 telemt 3.5.17 未修改源码的产物），v1.0.7 变的仍是脚本：装完机器上留底的那份安装器现在与仓库这份逐字节相同，接入信息多一行「服务器」（详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md)）。
+对应 Release `v1.0.8`（`latest`）。三个下载文件统一 `mtp-proxy-` 前缀；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。裸二进制自 v1.0.0 起未变（仍是上游 telemt 3.5.17 未修改源码的产物），v1.0.8 变的仍是脚本：修掉「awk 不支持区间表达式 `{32}` 的机器（Debian 12 自带的 mawk 就是）读不出 secret，重配置时还会静默换一把新密钥」，并把 `//etc/...` 这种双斜杠路径归一（详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md)）。
 
 注意 `mtp-proxy-install.sh` 在清单里只是为了方便你把三个文件一次核对完，**它不能自证**：清单和它来自同一个地方，那一层的信任起点仍然是 TLS 与仓库权限。真要更强保证，就分两步 —— 先只下载 `mtp-proxy-install-bundled.sh`，把它 SHA256 的前几位与 Release 页面上人工显示的值对一眼。
 
 | 资产 | SHA256 | 字节 |
 |---|---|---|
 | `mtp-proxy-install.sh`（一行安装引导器） | `8c9c8ddc598fdc37a28bd3ec9c6a99133cedd43cb44db529f006fb7daa7d261e` | 8,042 |
-| `mtp-proxy-install-bundled.sh`（单文件安装器） | `d79cea00dcbd81baa5cf3fade1524a43e8a7cf6ea270d2eed38145daba2d99e6` | 29,156,891 |
+| `mtp-proxy-install-bundled.sh`（单文件安装器） | `2a76e72a29bc15c29b2c5fed33c67b2b8702690d94f309953da7a01ce2a67999` | 29,160,996 |
 | `mtp-proxy-telemt-3.5.17-x86_64-linux-musl-static`（裸二进制） | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` | 20,994,128 |
 
 校验值随每次发布重算。若你手上的文件哈希与这张表不符，先确认自己下载的是哪个 Release：`latest` 会指向最新版，而旧版本的文件仍可通过 `releases/download/v1.0.0/...` 取到，两者哈希不同。
@@ -399,6 +399,9 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 | 端口上做不出 TLS 握手，但客户端也连不上 | 先确认端口已 `LISTENING`。没监听时的"连接被拒绝"会让 TLS 反验看起来"通过" |
 | `mtp status` 显示 `监听: 未知（本机没有 ss/netstat）` | 机器上既没有 `ss` 也没有 `netstat`（Alpine 默认不带 iproute2），脚本不猜「没在听」。装上 iproute2 就有确定答案，或者直接 `curl http://127.0.0.1:<控制API端口>/v1/health` |
 | 安装最后打印「本机没有 ss/netstat，端口监听无法确认」 | 这是**告知**不是失败：服务已经是 active，只是脚本没工具证明端口在听，所以没有回滚。要确定答案就装 iproute2 |
+| `mtp link` 报「读不出 … 里的 secret」 | v1.0.7 及更早的写法用 awk 区间表达式 `"[0-9a-f]{32}"`，**Debian 12 (bookworm) 自带的 mawk 1.3.4-20200120 不认 `{n}`**，那一行永远匹配不上。v1.0.8 起改成先宽松匹配再判长度，各家 awk 一致；临时办法是先 `apt-get install -y gawk`。注意旧版还有连带后果：读不出旧 secret 时重配置会**静默换一把新的**，客户端链接同时作废 —— 修好 awk 之前别重跑安装命令 |
+| 配置里 `[access.users]` 用的是大写十六进制 | 十六进制大小写等价，v1.0.8 起 `mtp` 认大写并在显示时统一小写（v1.0.7 只认小写，会当成读不出） |
+| 菜单/单元里路径长成 `//etc/telemt/telemt.toml` | v1.0.7 及更早把默认前缀 `/` 与路径直接拼接的结果。POSIX 下连续斜杠等于一个，功能不受影响；v1.0.8 起归一化，重装后单元里是干净的单斜杠 |
 | `mtp` 报「本机有 N 个实例」 | 本机装了多个实例，它不肯猜。`mtp status -s <服务名>`，或 `export MTP_SERVICE=<服务名>` |
 | `mtp` 报「找不到留底的安装器」 | `/usr/local/share/mtp/install-telemt.sh` 被删了（留底不含二进制，所以也别拿它当安装器用）。用 README 那一行安装命令重装，装完会自动补回来 |
 | `mtp port` 报「已被别的进程占用」/「与控制 API 撞了」 | 它按约定不动别人的端口，配置一个字节都没改。换一个端口，或先 `--api-port` 把 API 挪开 |
@@ -408,7 +411,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ## 实测到什么程度 / 没测什么
 
-**已实测通过**（真实 Debian 13 机器 + 真实手机客户端 + 隔离实例回归）：
+**已实测通过**（真实 Debian 13 机器 + Debian 12 那颗真·老 mawk（用 PATH 垫片顶上 `awk`）+ 真实手机客户端 + 隔离实例回归）：
 
 - 静态单文件在裸环境直接运行，无需任何运行库
 - 端到端转发：客户端与 DC 两侧 `ss -ti` 字节差值逐连接交叉相等
@@ -429,6 +432,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 - **机器上留底那份安装器与仓库正文整文件逐字节相同**（v1.0.7 起）：不是靠文档解释差额，而是打包器自检 —— 用安装器同一条切法从产物里切回正文，与源脚本 `cmp` 不同就不产出文件；安装后再从装好的实例里取那份副本比 `sha256`，并断言里面没有残留的整行打包标记
 - **接入信息四行**：`链接地址` / `服务器` / `端口` / `secret` 各占一行且值与配置一致，`mtp status`、`mtp link`、装完打印三处取同一段代码；`链接地址` 那行与上一版逐字节相同，一键导入不受影响
 - **只读命令在非终端下不写 stderr**：`mtp link` 在管道里跑（`ssh 主机 mtp link` 的等价场景）退出 0 且 stderr 一个字节都没有，不再冒「改用默认值」那句假警告
+- **awk 各家实现都能读（66 项，`test-awk.sh`）**：把 `awk` 换成 Debian 12 那颗真·`mawk 1.3.4-20200120`（实测不支持区间表达式）之后，全新安装、`mtp link`/`status`、`mtp port`、**重配置沿用旧 secret**、`mtp secret`、`check-config.sh` 的条目计数逐条通过；读不出来时宁可报错保留现场也不换密钥（只有 `--new-secret` 才换）；大写十六进制认得，显示统一小写；`//` 路径归一验到单元 `ExecStart`、`mtp status` 与菜单头部那行；`--prefix /opt/k2/` 这种带尾斜杠的写法也不再产出双斜杠；非交互卸载不带 `--purge`/`--keep-data` 仍按约定拒绝
 
 **未实测**：
 

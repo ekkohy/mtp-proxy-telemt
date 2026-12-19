@@ -117,6 +117,21 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# --prefix /（默认值）会拼出 //etc/telemt/telemt.toml 这种路径：POSIX 下连续斜杠等于一个斜杠，
+# 功能没问题，但它在单元文件里，而 mtp 菜单/报错是从单元里读路径的，于是人看到的是「//etc/...」，
+# 像坏了。做法：PREFIX 归一（压掉重复斜杠、去掉尾部斜杠，空值仍算 /），另外给一份去掉尾斜杠的
+# PROOT 专门用来拼路径 —— 根前缀时它是空串，"$PROOT/etc/x" 得到 /etc/x 而不是 //etc/x。
+norm_prefix() {
+  local p=${1:-/}
+  case $p in *//*) p=$(printf '%s' "$p" | sed 's://*:/:g') ;; esac
+  p=${p%/}
+  [ -n "$p" ] || p=/
+  printf '%s' "$p"
+}
+PREFIX=$(norm_prefix "$PREFIX")
+# PROOT 才是拿来拼路径的那个：根前缀时它是空串（"$PROOT/etc/x" -> /etc/x），其它前缀原样
+if [ "$PREFIX" = / ]; then PROOT=; else PROOT=$PREFIX; fi
+
 # 服务账号默认与服务同名。理由：配置权限是 root:<服务账号> + 0640，若多个实例共用一个
 # 系统账号（比如都用 telemt），实例之间就能互读对方的 secret；用 --service 起隔离实例时
 # 各用自己的账号才是真隔离。
@@ -127,15 +142,15 @@ esac
 printf '%s' "$RUN_USER" | grep -Eq '^[a-z_][a-z0-9_-]{0,30}$' \
   || die "--run-user 的名字不合法（要小写字母/下划线开头，只含 a-z0-9_-）: $RUN_USER"
 
-CONF_DIR="$PREFIX/etc/$SERVICE"
+CONF_DIR="$PROOT/etc/$SERVICE"
 CONF="$CONF_DIR/$SERVICE.toml"
-DATA_DIR="$PREFIX/var/lib/$SERVICE"
-BIN_DIR="$PREFIX/usr/local/bin"
+DATA_DIR="$PROOT/var/lib/$SERVICE"
+BIN_DIR="$PROOT/usr/local/bin"
 BIN="$BIN_DIR/$SERVICE"
 UNIT="/etc/systemd/system/$SERVICE.service"
 # 快捷命令 mtp 要用的东西：留一份去掉内置负载的安装器正文（改端口/改 secret/卸载都用得着，
 # 而且不需要再解出 28MB 二进制），外加一份本前缀下的实例清单，供多实例时 -s 选择
-SHARE_DIR="$PREFIX/usr/local/share/mtp"
+SHARE_DIR="$PROOT/usr/local/share/mtp"
 REGISTRY="$SHARE_DIR/services"
 STORED="$SHARE_DIR/install-telemt.sh"
 HELPER="$BIN_DIR/mtp"
@@ -260,22 +275,65 @@ conf_get() {  # conf_get <文件> <表名> <键> → 值（去掉引号）；找
   ' "$1" 2>/dev/null
 }
 
+# ---- 读 [access.users]：输出「名字<TAB>secret」（统一转小写）----------------------------
+# 为什么这里不写 "[0-9a-f]{32}"：awk 的区间表达式各家支持不齐 —— Debian 12 (bookworm) 自带的
+# mawk 1.3.4-20200120 不认 {n}，那一行永远匹配不上，于是那台机器上「读不出 secret」成了常态。
+# 更糟的是下面「重配置沿用旧 secret」也走这条读取：读不出来就静默生成一把新的，已接入的客户端
+# 同时失效还不提示。改成先宽松匹配十六进制、再用 length() 判 32 位，
+# POSIX awk / gawk / 各版本 mawk / busybox awk 表现一致（回归里拿真·老 mawk 验）。
+AK_USERS='
+  /^[[:space:]]*\[/ { in_u = ($0 ~ /^[[:space:]]*\[access\.users\][[:space:]]*$/); next }
+  !in_u { next }
+  {
+    line = $0
+    sub(/[[:space:]]*(#.*)?$/, "", line)
+    if (line !~ /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-fA-F]*"[[:space:]]*$/) next
+    val = line; sub(/^[^=]*=[[:space:]]*"/, "", val); sub(/"$/, "", val)
+    if (length(val) != 32) next
+    key = line; sub(/[[:space:]]*=.*$/, "", key); gsub(/[[:space:]]/, "", key)
+    print key "\t" tolower(val)
+  }'
+
 conf_first_user() {  # 打印 [access.users] 里第一条：名字<TAB>secret
-  awk '
-    /^[[:space:]]*\[access\.users\][[:space:]]*$/ { in_u = 1; next }
-    /^[[:space:]]*\[/ { in_u = 0; next }
-    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ {
-      u = $0; sub(/[[:space:]]*=.*$/, "", u); gsub(/[[:space:]]/, "", u)
-      if (match($0, /[0-9a-f]{32}/)) { print u "\t" substr($0, RSTART, RLENGTH); exit }
-    }' "$1" 2>/dev/null
+  awk "$AK_USERS" "$1" 2>/dev/null | head -1
 }
 
 conf_user_count() {  # [access.users] 里有几条
-  awk '
-    /^[[:space:]]*\[access\.users\][[:space:]]*$/ { in_u = 1; next }
-    /^[[:space:]]*\[/ { in_u = 0; next }
-    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ { n++ }
-    END { print n + 0 }' "$1" 2>/dev/null
+  awk "$AK_USERS" "$1" 2>/dev/null | wc -l | tr -d ' \n'
+}
+
+mask_hex_line() {  # 打码：引号里的十六进制只留首 4 位尾 2 位，别把密钥打进终端和日志
+  sed -E 's/"([0-9a-fA-F]{4})[0-9a-fA-F]*([0-9a-fA-F]{2})"/"\1……\2"/g'
+}
+
+conf_read_reason() {  # conf_read_reason <文件> <期望的表名>：读不出东西时的真实原因
+  local f=$1 want=$2 raw rc first
+  if [ ! -e "$f" ]; then printf '%s 不存在' "$f"; return; fi
+  if [ ! -r "$f" ]; then
+    printf '%s 读不了（权限 %s，当前用户 %s；里面可能有密钥，故意只给 root 和服务账号读）' \
+      "$f" "$(stat -c '%a %U:%G' "$f" 2>/dev/null)" "$(id -un)"
+    return
+  fi
+  if ! command -v awk >/dev/null 2>&1; then
+    printf '系统里没有 awk。装一个再试：apt-get install -y mawk（或 gawk）'; return
+  fi
+  if ! awk 'BEGIN { exit 0 }' </dev/null >/dev/null 2>&1; then
+    printf 'awk 跑不起来：%s' "$(awk 'BEGIN { exit 0 }' </dev/null 2>&1 | head -1)"; return
+  fi
+  # 表名用字符串比较，不用正则：省得各家 awk 再在方括号转义上出花样
+  raw=$(awk -v sec="$want" '
+    { l = $0; sub(/^[[:space:]]+/, "", l) }
+    l == "[" sec "]" { u = 1; seen = 1; next }
+    substr(l, 1, 1) == "[" { u = 0; next }
+    u && substr(l, 1, 1) != "#" && l != "" && first == "" { first = l }
+    END { if (!seen) exit 2; if (first == "") exit 3; print first }' "$f" 2>/dev/null)
+  rc=$?
+  if [ "$rc" = 2 ]; then printf '%s 里没有 [%s] 表' "$f" "$want"; return; fi
+  if [ "$rc" = 3 ]; then printf '[%s] 表里一行内容都没有（全被注释或空行）' "$want"; return; fi
+  first=$(printf '%s' "$raw" | mask_hex_line)
+  printf '[%s] 的第一行是：%s —— 这形状读不出「名字 = "<32 位十六进制>"」；awk 是 %s（%s）' \
+    "$want" "${first:-（空）}" "$(command -v awk)" \
+    "$({ awk -W version 2>&1 || awk --version 2>&1; } | head -1 | cut -c1-32)"
 }
 
 mode_from_conf() {  # 把 modes 表折回模式名，用来决定链接里的 dd 前缀
@@ -427,7 +485,7 @@ show_info() {  # 四行接入信息：链接地址 / 服务器 / 端口 / secret
   port=$(conf_get "$CONF" server port || true)
   kv=$(conf_first_user "$CONF")
   user=$(printf '%s' "$kv" | cut -f1); secret=$(printf '%s' "$kv" | cut -f2)
-  [ -n "$secret" ] || die "读不出 $CONF 里的 secret（[access.users] 被手工改过？）"
+  [ -n "$secret" ] || die "读不出 $CONF 里的 secret：$(conf_read_reason "$CONF" access.users)"
   [ -n "$host" ] || host=$(hostname -I 2>/dev/null | awk '{print $1}')
   mode=$(mode_from_conf "$CONF")
   link_secret=$secret
@@ -449,7 +507,7 @@ do_change_port() {
   require_installed
   local cur api_listen api_port bak st
   cur=$(conf_get "$CONF" server port || true)
-  [ -n "$cur" ] || die "读不出 $CONF 里的端口（[server] 表被手工改过？）"
+  [ -n "$cur" ] || die "读不出 $CONF 里的端口：$(conf_read_reason "$CONF" server)"
   [ -n "$NEW_PORT" ] || ask NEW_PORT '新端口' "$cur" '^[0-9]{2,5}$'
   printf '%s' "$NEW_PORT" | grep -Eq '^[0-9]{1,5}$' || die "端口要是数字: $NEW_PORT"
   [ "$NEW_PORT" -ge 1 ] && [ "$NEW_PORT" -le 65534 ] || die '端口范围 1-65534'
@@ -512,11 +570,17 @@ do_rotate_secret() {
   log '换 secret（端口与限速/配额原样保留）'
   bak=$(backup_conf)
   awk -v np="$new" '
-    /^[[:space:]]*\[access\.users\][[:space:]]*$/ { in_u = 1; print; next }
-    /^[[:space:]]*\[/ { in_u = 0; print; next }
-    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ && !done {
-      u = $0; sub(/[[:space:]]*=.*$/, "", u); gsub(/[[:space:]]/, "", u)
-      printf "%s = \"%s\"\n", u, np; done = 1; changed = 1; next
+    /^[[:space:]]*\[/ { in_u = ($0 ~ /^[[:space:]]*\[access\.users\][[:space:]]*$/); print; next }
+    in_u && !done {
+      line = $0
+      sub(/[[:space:]]*(#.*)?$/, "", line)
+      if (line ~ /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-fA-F]*"[[:space:]]*$/) {
+        v = line; sub(/^[^=]*=[[:space:]]*"/, "", v); sub(/"$/, "", v)
+        if (length(v) == 32) {
+          u = line; sub(/[[:space:]]*=.*$/, "", u); gsub(/[[:space:]]/, "", u)
+          printf "%s = \"%s\"\n", u, np; done = 1; changed = 1; next
+        }
+      }
     }
     { print }
     END { exit !changed }
@@ -877,11 +941,15 @@ ask USERNAME   '用户名（仅用于管理）' "$USERNAME" '^[A-Za-z0-9_-]{1,32
 # [access.users] 表里把值抠出来接着用。要换用 --new-secret 或直接 --secret。
 OLD_SECRET=''
 if [ -f "$CONF" ]; then
-  OLD_SECRET=$(awk '
-    /^[[:space:]]*\[/ { in_u = ($0 ~ /^[[:space:]]*\[access\.users\][[:space:]]*$/); next }
-    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ {
-      if (match($0, /[0-9a-f]{32}/)) { print substr($0, RSTART, RLENGTH); exit }
-    }' "$CONF" 2>/dev/null || true)
+  OLD_SECRET=$(conf_first_user "$CONF" | cut -f2)
+  # 已有配置却读不出 secret 时，绝不能"顺手生成一把新的"：那等于把所有已接入客户端静默踢下线。
+  # v1.0.7 及更早正是这么在 Debian 12 上踩坑的：老 mawk 不认区间表达式 → 读成空 → 直接生成新密钥，
+  # 而且连「已沿用旧 secret」那句提示都不会打印，用户根本不知道链接为什么突然全废。
+  if [ -z "$OLD_SECRET" ] && [ "$NEW_SECRET" = no ] && [ "$SECRET" = auto ]; then
+    die "$CONF 已存在，但读不出里面的 secret：$(conf_read_reason "$CONF" access.users)
+        不敢擅自换成新 secret（那会让已接入的客户端全部失效）。确认要换新的：重跑并加 --new-secret；
+        想保住原来的链接：先按上面的原因把 awk 或配置修好，再重跑（secret 会自动沿用）。"
+  fi
 fi
 if [ "$NEW_SECRET" = no ] && [ "$SECRET" = auto ] && [ -n "$OLD_SECRET" ]; then
   SECRET=$OLD_SECRET
