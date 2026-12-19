@@ -1,0 +1,436 @@
+# 无 TLS 的 MTProxy（telemt）构建与部署
+
+## 结论回顾：为什么是 telemt
+
+| 实现 | 能否做到「完全不含 TLS」 | 静态单文件 |
+|---|---|---|
+| **mtg v2** | **不能**。`mtglib/secret.go` 硬性要求 secret 首字节 `0xee` 且必须带域名，否则报错；legacy 无前缀 secret 和 `dd` 已被作者删除 | 能 |
+| **telemt** | **能**。`[general.modes] tls = false` + `classic = true` | 能（Rust musl target） |
+| 官方 C 版 MTProxy | 能（`-S <hex>` 默认无 fake TLS） | 麻烦，要自己搞静态 `libssl.a`/`libz.a` |
+
+mtg 的源码证据：
+
+```go
+if decoded[0] != secretFakeTLSFirstByte {
+    return fmt.Errorf("incorrect first byte of secret: %#x", decoded[0])
+}
+...
+if s.Host == "" { return fmt.Errorf("hostname cannot be empty: %s", text) }
+```
+
+## 构建
+
+在 Debian 编译机上：
+
+```bash
+sudo bash build-telemt.sh                # 跟默认分支
+REF=v3.5.17 sudo bash build-telemt.sh    # 或锁定 release tag，便于复现
+```
+
+产物在 `/opt/telemt-build/artifacts/telemt-<版本>-x86_64-linux-musl-static`，脚本会自动用 `file` / `ldd` / `readelf -d` 验证它确实没有 `NEEDED` 动态依赖，并生成 `.sha256`。验证不通过脚本会直接失败退出，不会把半成品交给你。
+
+编译目标 `x86_64-unknown-linux-musl` 默认 `crt-static`，产物不依赖 glibc / musl libc / 任何 `.so`，扔 Ubuntu、CentOS、Alpine 都能直接跑。
+
+**注意**：telemt 的 `Cargo.toml` 里 `lto = "fat"` + `codegen-units = 1`，在 ≤1GB 内存的机器上容易 OOM。脚本会在这种情况下自动降级成 `lto=thin` 重试，功能一致，只是体积略大。
+
+## 部署到 VPS
+
+推荐用引导式安装器 `install-telemt.sh`（可自定义端口/模式/secret/限速等，失败自动回滚）。想要只传一个文件，就用打包好自带二进制的 `dist/install-telemt-bundled.sh`：
+
+```bash
+# 单文件：scp 过去就能装（默认 8443 + secure-only + 无 TLS）
+scp dist/install-telemt-bundled.sh user@VPS:~/
+ssh user@VPS
+sudo bash install-telemt-bundled.sh              # 一路回车
+sudo bash install-telemt-bundled.sh --yes --port 9443 --public-host proxy.example.com   # 或非交互
+```
+
+不带二进制时用 `install-telemt.sh`，把它和二进制放同一目录即可（或 `--binary` 指定路径）。细节与参数见下文「引导式安装器」。
+
+`deploy-telemt.sh` 保留作为对已有实例重部署的窄路径（会检查静态性、建用户、生成 secret、装 systemd、做 TLS 反验）：
+
+```bash
+# 把三个文件放同一目录
+scp telemt-*-x86_64-linux-musl-static telemt.toml telemt.service deploy-telemt.sh user@VPS:~/
+ssh user@VPS
+sudo bash deploy-telemt.sh ./telemt-*-x86_64-linux-musl-static
+```
+
+手动流程等价如下：
+
+```bash
+# 1. 传二进制
+install -m 0755 telemt-*-x86_64-linux-musl-static /usr/local/bin/telemt
+
+# 2. 建用户和数据目录
+useradd --system --home-dir /var/lib/telemt --shell /usr/sbin/nologin telemt
+mkdir -p /etc/telemt /var/lib/telemt
+
+# 3. 配置 + 生成 secret
+cp telemt.toml /etc/telemt/telemt.toml
+od -An -tx1 -N16 /dev/urandom | tr -d ' \n'   # 输出 32 位 hex，填进 [access.users]
+chmod 640 /etc/telemt/telemt.toml && chgrp telemt /etc/telemt/telemt.toml
+
+# 4. 起服务
+cp telemt.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now telemt
+systemctl status telemt
+
+# 5. 放行端口（注意是 8443，不是 443）
+ufw allow 8443/tcp
+```
+
+## 实际构建结果（已验证）
+
+在 Debian 13 trixie / rustc 1.100.1 上构建，`lto=fat` 用时 4m37s：
+
+| 项 | 值 |
+|---|---|
+| 版本 | telemt 3.5.17（commit `dac7aee`，`3.5.17-15-gdac7aee`） |
+| SHA256 | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` |
+| 大小 | 20.02 MB（已 strip） |
+| ELF 头 | `7F 45 4C 46 02 01 01`，`e_type=03`(PIE)，`e_machine=3E 00`(x86-64) |
+
+静态性三重验证：
+
+```
+file          →  static-pie linked, stripped
+ldd           →  statically linked
+readelf -l    →  PT_INTERP 段数量 = 0     ← 连动态加载器都不需要
+readelf -d    →  有 Dynamic section，但 0 个 NEEDED
+```
+
+最后一条要注意：static-pie 会有一个 Dynamic section（自重定位表 RELA/INIT），**它不是动态依赖**。判断静态与否要看有没有 `NEEDED` 条目，这里是 0 个。
+
+### 「确实没有 TLS」的双向证据
+
+正向（服务端自己的判断）：
+
+```
+telemt::proxy::client::running_lifecycle: Handshake type detected  is_tls=false
+telemt::proxy::handshake::mtproto:        MTProto handshake: no matching user found
+```
+
+反向（外部探测）：
+
+```bash
+echo Q | openssl s_client -connect 127.0.0.1:8443
+# → error:0A000126:SSL routines::unexpected eof while reading
+```
+
+握手做不出来，端口上不存在 TLS 服务。
+
+### 已验证 / 未验证
+
+已验证：静态性、进程能起来并监听、`tls = false` 生效、控制 API 与 `healthcheck --mode ready` 返回 ok、出网可达 Telegram DC（149.154.167.51 / 149.154.175.53 的 443 均通）、Middle-End pool 能拉到 `proxy-secret`（len=128, key_sig `0xcafaf9c4`）并开始初始化 12 台 ME。
+
+**未验证：真实 Telegram 客户端跑通完整会话。** 这一步只能拿手机客户端连一次，看日志里是否出现成功的 MTProto 握手与转发流量。
+
+### 一个正常的启动瞬时现象
+
+首次启动会先报一条 ERROR，然后自己恢复：
+
+```
+ERROR ME startup failed: proxy-secret is unavailable and no saved secret found; falling back to direct mode
+...
+ INFO Downloaded proxy-secret OK len=128
+ INFO ME pool initialization continues in background; startup continues with conditional Direct fallback
+```
+
+因为 `proxy-secret` 要第一次运行时才从 Telegram 下载并缓存，之前会临时退回 Direct 直连模式。**不是故障**，第二次启动就不会再出现。
+
+
+
+## 客户端接入
+
+设 secret 为 `cafe...babe`（32 位 hex），VPS 地址 `1.2.3.4`，端口 `8443`：
+
+| 模式 | secret 写法 | 说明 |
+|---|---|---|
+| Classic | `cafe...babe` | 纯 MTProto 混淆，开头无任何假 TLS 字节 |
+| Secure（推荐） | `dd` + `cafe...babe` | 同样无 TLS，但加随机包长填充，更抗包长特征识别 |
+
+```
+tg://proxy?server=1.2.3.4&port=8443&secret=ddcafe...babe
+https://t.me/proxy?server=1.2.3.4&port=8443&secret=ddcafe...babe
+```
+
+Telegram 客户端里：设置 → 代理 → 添加代理，填服务器 / 端口 / 密钥。
+
+## 两个实践要点
+
+1. **别监听 443。** 不做 fake TLS 却在 443 上跑非 TLS 的高熵流量，本身就是 DPI 眼里的强异常信号。用 8443 这类非标准端口，只依赖载荷层混淆。
+2. **优先用 `dd`（Secure）而不是纯 Classic。** 官方 MTProxy 的 README 就提到「某些 ISP 靠包长识别 MTProxy」，随机填充正是针对这个的；而 `dd` 模式不含任何 TLS，符合你的要求。
+
+## 控制 API
+
+只绑回环，别暴露公网：
+
+```bash
+curl -s http://127.0.0.1:9091/v1/health
+telemt healthcheck --mode ready /etc/telemt/telemt.toml
+```
+
+改完配置热加载：
+
+```bash
+telemt reload /etc/telemt/telemt.toml
+```
+
+## 内网测试机实测记录
+
+环境：Debian 13 / x86_64 / **1 vCPU / 965MB** / 磁盘 4.8G，地址是内网 `203.0.113.10`。静态二进制直接跑起来，无需任何运行库。
+
+部署后状态：
+
+```
+Transport: Direct DC - TCP - standard DC-over-TCP
+Listening on TCP endpoint addr=0.0.0.0:8443 transport=Mtproxy
+NRestarts=0    RSS = 30.6 MB    60s 内 WARN/ERROR = 1 条
+```
+
+唯一那条 WARN 是 `Classic mode is vulnerable to DPI detection; enable only for legacy clients` —— 属于提示不是故障，正是"无 TLS"这个选择的固有代价。`openssl s_client` 打 8443 依旧握手被拒。
+
+### 实测暴露并修掉的四个问题
+
+| 症状 | 根因 | 处理 |
+|---|---|---|
+| `file: command not found` 直接退出 | 脚本顶部 `set -euo pipefail` 把展示性命令变成致命错误，精简系统常无 `file` | `file` 改可选，静态性判断交给 `readelf`，再用 ELF 魔数兜底 |
+| 打印出的 secret 是全零 `0000...` | 提取用了无锚定的 `grep -Eo '[0-9a-f]{32}'`，先抓到配置注释里的示例占位 | 提取改为锚定行首 `^[key] = "[0-9a-f]{32}"`，与守卫逻辑一致 |
+| `Failed to ... : Read-only file system` | `ProtectSystem=strict` 把 `/` 挂只读，进程没地方写 `telemt.limit.json` / 快照 | unit 加 `WorkingDirectory=/var/lib/telemt`（该目录已 `chown telemt`） |
+| 12 台 ME 全 `alive=0`，每 900s 刷一轮 WARN | 出站到 `149.154.175.100:8888` **被静默丢弃（超时不是拒绝）**，同机 443 全通 | 部署脚本先探 8888，不通就自动置 `use_middle_proxy = false` 走直连 |
+
+### 一个假阳性陷阱（值得记住）
+
+部署脚本第 5 步用 `openssl s_client` 握手失败来证明"没有 TLS"，但**进程没起来时端口连接被拒，握手同样失败** —— 这项检查会变成摆设。所以现在先轮询等到 `ss -ltn` 出现 `:8443`，再确认 TCP 能建立，之后握手失败才是"协议层无 TLS"的证据。
+
+同理，验证目录可写不能用 root 的 `test -w`（永远为真），要 `su -s /bin/bash telemt -c 'touch ...'` 真正降权试写。
+
+### 链接里的地址
+
+`deploy-telemt.sh` 用 `ifconfig.me` 生成链接，内网机器上那会是个错的公网地址。测试机已把 `public_host = "203.0.113.10"` 写进 `[general.links]`，日志里的链接就正确了。正式上线按实际可达地址填 `public_host`（或域名）。
+
+## 端到端已验证（真实客户端）
+
+手机客户端经 `203.0.113.20` 连入 `203.0.113.10:8443`，实测证据：
+
+```
+API  /v1/users        current_connections=4   active_unique_ips=1 ["203.0.113.20"]
+API  /v1/stats/upstreams  connect_attempt=7  connect_success=7  connect_fail=0
+                          healthy_total=1/1  route_kind=direct  dc 1-5 全部有延迟样本
+```
+
+转发正确性用 `ss -ti` 的 tcp_info 字节计数做 15 秒差值，客户端侧与 DC 侧**逐连接精确配对**：
+
+```
+客户端 50581 上行   368  →  DC 149.154.171.5  发出   368   相等
+DC    149.154.171.5 收  2159  →  客户端 50581 发出  2159   相等
+客户端 50582 上行   796  →  DC 149.154.175.50  发出   796   相等
+DC    149.154.175.50 收  2410  →  客户端 50582 发出  2410   相等
+客户端 50594 上行  2698  →  DC 149.154.167.91  发出  2698   相等
+DC    149.154.167.91 收 63077  →  客户端 50594 发出 63077   相等
+```
+
+15 秒合计：上行 5038 = 5038（逐字节相等），下行 DC 侧 76,986 vs 客户端侧 77,714，差 728 字节（0.94%）来自采样边界上代理内部缓冲区的存量排出。
+
+同期 `openssl s_client` 打 8443 仍握手被拒 —— 即：**真实会话在跑，且这个端口上没有 TLS**。
+
+### 测量方法上的两个坑（都是我自己踩过的）
+
+`ss` 的过滤器左括号后**必须有空格**：`'( sport = :8443 )'` 可以，`'(sport = :8443)'` 解析失败。加上当时顺手写了 `2>/dev/null`，"过滤器语法错误"就被吞成了"零条连接"的假结论。调试期保留 stderr。
+
+`ss -tn` 的第 2/3 列是 Recv-Q/Send-Q（正常空闲时恒为 0），**不是字节数**。要量流量得用 `ss -ti` 续行里的 `bytes_sent` / `bytes_received`。另外这台精简系统没有 python3，解析 JSON 只能靠 `tr`/`sed`。
+
+## 最终生效配置：只留 Secure
+
+`[general.modes]` 改成 `classic = false` / `secure = true` / `tls = false` 之后，服务端自证的三处：
+
+```
+启动横幅   Modes: classic=false secure=true tls=false
+握手日志   MTProto handshake successful peer=203.0.113.20:50627 user=me dc=5 proto=Secure tls=false
+链接横幅   MAESTRO: DD: tg://proxy?server=203.0.113.10&port=8443&secret=dd...      ← 只打 DD 一条
+```
+
+原先那条 `WARN Classic mode is vulnerable to DPI detection` 随之消失，本进程 WARN/ERROR 归 0。客户端如果本来用的就是带 `dd` 前缀的链接，**切换后无需任何改动**，重启服务时会自动重连（实测 3~4 条连接秒级恢复）。
+
+## 这台机器的出网实况：抖动，不是稳定封锁
+
+这一段的前后结论改过三次，把过程留在这里，避免以后又被单点样本带偏。
+
+第一次：测 `149.154.175.100:8888` 超时 → 归因"8888 被丢弃"。
+第二次：补测发现 `149.154.175.100:443` 也超时、而其余 DC 的 8888 全超时 → 改口"8888 端口级封锁 + DC3 额外按 IP 过滤"。
+第三次：几分钟后同一批目标**发生翻转**，前两个结论都不成立：
+
+| 时刻 | DC1 `175.50` | DC2 `171.5` | DC4 `167.91` | DC3 `175.100` |
+|---|---|---|---|---|
+| 06:21 启动报告 | 1 ms | 1 ms | 1 ms | **FAIL** |
+| 06:26 补测 | 超时 | 超时 | 超时 | **7 ms OK** |
+| 06:29–06:30 | OK | OK | OK | OK |
+
+同时刻对照组一直 7-8ms 正常：Cloudflare / Google / GitHub 的 443、出口 HTTPS 200、DNS 解析正常；本机也没有资源问题（`TIME_WAIT=4`、`SYN-SENT=0`、conntrack 未加载、telemt fd=14、内存 19MB）。失败形态是纯超时（连 RST 都没有），可达时一律 7-8ms。
+
+**最终判定：这台内网测试机的出站到 Telegram 是间歇抖动的，不是任何稳定策略。** 结论只能下到这一步 —— 单次或单目标观测都不足以刻画它。真实公网 VPS 上重测才有意义。
+
+### 抖动期间与自愈过程（代理侧表现）
+
+```
+06:24–06:28  DC 连接超时 → WARN: Upstream marked unhealthy / Connection closed with error
+             API: ready:false  reason:"no_healthy_upstreams"  healthy_upstreams:0/1
+             期间客户端持续重试，握手能过但转发失败（累计 18 次 Connection closed with error）
+06:28:58     五个目标全部恢复 → ready:true，客户端自动重连 3 条
+06:29:43–06:30:40  连续 8 轮全 OK，WARN 计数冻结在 103（零新增），转发双向逐字节相等
+```
+
+**没有对服务端做任何干预，路径恢复后代理与客户端都自行恢复正常。** 也就是说这种抖动下代理的行为是正确退避 + 自愈，不是卡死；`no_healthy_upstreams` 期间 `admission_open` 仍为 `true`，只是会话建不起来。
+
+### 排查手法（可复用）
+
+判定"是代理坏了还是网络坏了"，要同时测三类目标再下结论：目标服务（各 DC IP:443）、对照组（`1.1.1.1` / `8.8.8.8` / GitHub 的 443）、本机资源（`TIME_WAIT` / `SYN-SENT` / conntrack / fd）。只测目标服务就把锅甩给程序，是我这几轮实际犯过的错。脚本见 `diag-egress.sh`、`flap-monitor.sh`。
+
+`deploy-telemt.sh` 的 middle-end 探测遍历 4 个候选地址，任一 8888 可达才保留 ME —— 但注意它同样只是单次观测，在抖动机房可能误判，必要时手工核对 `journalctl` 里的启动连通性报告。
+
+影响：ME 池完全不可用（middle-end 就用这些地址），代理只能跑 Direct；客户端若被分配到 DC3 会连不上。换机房前值得先看这份报告。
+
+## 脚本行为修正汇总
+
+`deploy-telemt.sh` 经实测驱动的六处修正：
+
+1. `file` 从硬依赖改为可选，静态性判断交给 `readelf -d` 查 `NEEDED`，再用 ELF 魔数兜底
+2. 提取 secret 锚定行首，不再抓注释里的 `0000...` 占位；并校验裸键落在 `[access.users]` 表下
+3. 先轮询等到端口 `LISTENING` 且 TCP 可连，再做 TLS 反验，避免"连接被拒"被当成"没有 TLS"的假阳性
+4. 先探 middle-end 可达性，不通则自动 `use_middle_proxy = false`，避免每 900s 重试刷屏
+5. 接入链接**只打印实际启用的模式**（`classic=false` 时不再打出一条连不上的 Classic 链接）
+6. 地址优先取配置里的 `public_host`，没有才回落到 `ifconfig.me`（内网机器上后者会打出连不通的地址）
+
+`telemt.service` 加 `WorkingDirectory=/var/lib/telemt`，配合 `ProtectSystem=strict` 才有可写目录存放 quota 快照，否则每次退出都会报 `Read-only file system`。
+
+## 使用限制（apply-limits.sh）
+
+限制字段是 `[access]` 下的一组**并列 map，键为用户名**，不是 `[access.users]` 的内联字段 —— 写成 `me = { max_tcp_conns = 8 }` 那种形式不会生效（依据 `src/config/types/access.rs` 的 `AccessConfig`）。
+
+```toml
+[access.user_max_tcp_conns]     me = 8                    # 并发 TCP，Telegram 正常 2~4
+[access.user_max_unique_ips]    me = 3                    # 同一 secret 的不同来源 IP 数
+[access.user_data_quota]        me = 107374182400         # 100 GiB
+[access.user_quota_periods]     me = "monthly"            # 只接受 daily|weekly|monthly
+[access.user_rate_limits.me]    up_bps = 10000000         # 0 = 不限
+                                down_bps = 50000000
+```
+
+两处会直接导致启动失败的硬约束，源码里核对过：
+
+1. `user_quota_periods.<user>` 要求该用户存在**且** `user_data_quota.<user> > 0`，否则报 `access.user_quota_periods.x requires an existing user with a positive data quota`
+2. `UserQuotaPeriod` 是 `#[serde(rename_all = "lowercase")]`，写 `"Monthly"` 会解析失败
+
+`apply-limits.sh` 的做法：备份 → 记下原权限/属主 → 按标记行截断旧段落（幂等，实测连跑两次每张表仍只有 1 份）→ 追加 → **还原权限** → 重启，**90 秒内没进 LISTENING 就自动回滚备份并再次启动**。生效确认看 API 的 `limits.effective`：
+
+```
+max_tcp_conns=8  max_unique_ips=3  data_quota_bytes=107374182400  quota_period=monthly
+rate_limit_up_bps=10000000  rate_limit_down_bps=50000000
+limits.desired / limits.effective 均为 {"value":8,"origin":"user_override"}
+```
+
+`origin: user_override` 说明是用户级覆盖而非继承全局（全局 `user_max_*_global_each` 默认 0 = 不限）。改完客户端自动重连，`WARN/ERROR` 保持 0。
+
+**没能验证的部分**：限制的实际拦截动作没测 —— 要触发 `max_unique_ips` 需要 4 个不同来源 IP，触发 `max_tcp_conns` 需要 8 个合法 MTProto 会话，内网测试机造不出这些条件。已验证到的程度是：配置被正确解析、值进入 `effective` 且来源标记正确、服务正常承载既有会话。
+
+### 这个脚本自己制造过的安全事故（已修）
+
+第一版用 `awk ... > $CONF.tmp && mv $CONF.tmp $CONF` 改配置。`mv` 是换 inode，新文件的 mode/group 是**默认值 0644 root:root**，于是部署时 `chmod 640 + chgrp telemt` 的收紧被静默抹掉，**含 secret 的配置变成同机任何账号可读**。服务仍然正常（644 谁都能读，所以反而更"稳"），因此这个回归完全没有表面症状 —— 是后来写安装器时对比权限才发现的。
+
+正确姿势两条：
+
+1. 改配置前先 `stat -Lc '%a'` / `'%u:%g'` 记下来，`mv` 之后 `chmod` + `chown` 还原
+2. 目标形态是 `0640 root:telemt`：**0640 root:root 会让服务读不到自己的配置**（`Config error: Permission denied (os error 13)`，表现为 systemd 反复 1/FAILURE 重启），0644 则泄露 secret，两种错法都见过
+
+测试机上已把主配置修回 `640 root:telemt`，四个 `.bak*` 备份收紧为 `600 root:telemt`，并用 `runuser -u nobody -- cat` 确认其他账号读不到、`runuser -u telemt -- head` 确认服务用户读得到。
+
+## 引导式安装器 install-telemt.sh
+
+一台干净机器上从零装到能用的完整脚本，取代 `deploy-telemt.sh`（后者仍保留，是对已有实例做重部署的窄路径）。
+
+```bash
+# 交互：一路回车，中括号里是默认值
+sudo bash install-telemt.sh
+
+# 非交互：预设值跳过提问
+sudo bash install-telemt.sh --yes --port 9443 --mode secure \
+     --public-host proxy.example.com --quota-gb 200 --max-ips 5
+```
+
+可自定义的项：`--port --listen --mode --user --secret --public-host --max-conns --max-ips --quota-gb --quota-period --up-mbps --down-mbps --no-limits --api-port --no-api --no-systemd --prefix --service --binary --dry-run --yes`。
+
+`--mode` 三档都保持 `tls = false`：`secure` → `classic=false secure=true`；`classic` → `classic=true secure=false`；`secure+classic` → 两者都开。
+
+### 单文件形态（自带二进制）
+
+```bash
+bash pack-install.sh install-telemt.sh telemt-3.5.17-x86_64-linux-musl-static install-telemt-bundled.sh
+# 产物 28MB，只需这一个文件： scp 过去 → sudo bash install-telemt-bundled.sh
+```
+
+打包器三重自检：产物过 `bash -n`；解出的负载 SHA 必须等于原二进制；正文用 `cmp -n $(stat -c%s 源)` 按字节确认与源脚本一致。负载每行加 `# ` 前缀（纯注释），所以 bash 即便解析到也不会当命令执行，`bash -n` 才能整文件通过；正文在负载前显式 `exit 0`。
+
+跨平台验证过：Linux 上 `awk|base64 -d` 与 Windows 上 PowerShell `[Convert]::FromBase64String` 解出的都是 `dc2516f1…`、20994128 字节。
+
+### 实测抓到并修掉的 bug（每个都是真跑出来的）
+
+| 症状 | 根因 |
+|---|---|
+| `--prefix` 隔离安装时 `install: cannot create ... No such file` | 只 `mkdir -p` 了配置和数据目录，漏了 `$BIN_DIR`；更糟的是 `echo "已安装"` 写在 `&&` 链外，安装失败也照打，等于撒谎 |
+| 失败后 systemd 一直 203/EXEC 循环重启 | 回滚只 `restart`，没先 `stop`，也没在全新安装失败时 `disable` |
+| `Permission denied (os error 13)` 起不来 | 配置 `0640 root:root`，服务用户读不到（见上一节） |
+| 幂等重跑会变成 TOML 重复表 → 启动失败 | 段落标记写在段落**末尾**，"截到标记行"的清理只删掉标记留下段落 |
+| 非 tty 下可能永久卡死 | `read` 遇 EOF 后若默认值本身不合法会 `continue` 再次 read 到 EOF，无限循环；现在 EOF + 默认值不合法直接报错退出并提示用哪个参数 |
+| `--port 443` 会 EACCES | unit 把 `CapabilityBoundingSet` 清空了；现在端口 <1024 才条件性加 `CAP_NET_BIND_SERVICE` |
+| 重复运行给自己改配置时把自己判成"端口被占用" | 预检加了归属判断：`ss -Htlnp` 里的 pid 等于自家 `MainPID` 就放行，并先 `stop` 再 `start`（否则旧监听会骗过就绪探测，回滚形同虚设） |
+| 摘要打出 `no（并发 8 / IP 3 ...）` 自相矛盾 | `${WITH_LIMITS:+...}` 对恒非空的 `yes/no` 变量永远展开 |
+
+就绪等待从 40s 提到 90s：实测冷启动到 `LISTENING` 就要 27s（telemt 启动会自己探一轮 DC），预算小了会把正常慢启动误判成失败。
+
+已验证通过的路径：交互模式（喂 `abc` 会被正则拒绝并重问，最终端口是 18446）、非交互 `--yes`、`--dry-run`（不落盘、不装 unit）、`--help`、单文件自解压、同端口重配置（限速改动写进去且 API 回报 `rate_limit_down_bps:20000000`）、TLS 反验、失败回滚与清理。测试全程用隔离实例（`--prefix /opt/it* --service telemt-it* --port 1844x`），主实例 8443 未受影响，测完清理干净（`systemctl list-unit-files 'telemt*'` 只剩 `telemt.service`）。
+
+### 重新编译的结果：产物逐字节不变
+
+用户要求的"把修好的东西编进去"这一项，实测结论是**没有东西可编**：之前修的 secret 提取、静态性判断、`WorkingDirectory`、按模式打印链接、幂等标记全在 shell 脚本和 systemd unit 里，二进制行为一行未改。按当前 HEAD（`dac7aee` = `3.5.17-15`，上游无更新提交、最新 tag 仍是 `3.5.17`）删掉 target 全量重编，4m01s 后的产物 SHA256 仍是 `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d`，与已部署的那份完全相同（顺带说明这个构建是可复现的）。`readelf -d` 无 `NEEDED`、`ldd` 报 statically linked、`static-pie linked`，实跑 `telemt 3.5.17`。
+
+### 两个新增的判读教训
+
+1. **`ready:true` 不等于 DC 可达。** 有一次 `/v1/health/ready` 报 `ready:true healthy_upstreams:1/1`，同一时刻原始 TCP 探测四个 DC 的 443 全部超时，而 `1.1.1.1:443` 正常。健康判定有缓存成分，可达性要自己按 `目标IP × 端口` 逐个探。
+2. **Windows 侧改脚本文件要当心编码。** `Get-Content -Raw` 不指定编码会按本地码页解码 UTF-8，中文注释直接变乱码；`Set-Content -Encoding utf8` 又会加 BOM，导致远端 `bash` 把 shebang 读成 `\xef\xbb\xbf#!/usr/bin/env`。后果很隐蔽：脚本还能跑，但里面的中文 grep 永远空匹配，测试断言集体假通过。要么别用 PowerShell 重写这些文件，要么远端先 `sed -i '1s/^\xef\xbb\xbf//'`，并且**断言用 ASCII**。
+
+## 整理成公开仓库这一轮：又抓出 5 个 bug
+
+把脚本拆进仓库结构、把硬编码的路径/端口/服务名参数化之后，跑了一轮 70+ 项的针对性回归（隔离实例：`--prefix /opt/x4 --service telemt-x4 --port 1848x`，测完 `disable`+`userdel`+删目录，主实例与构建产物不受影响）。下面每条都是真跑出来的，不是 review 看出来的：
+
+| 症状 | 根因 | 教训 |
+|---|---|---|
+| **全新机器装完起不来**：`Config error: Permission denied (os error 13)`，配置变成 `0640 root:root` | `chown "root:$RUN_USER" "$CONF" 2>/dev/null \|\| chown root "$CONF"` —— 服务账号要到"装二进制"那一步才创建，写配置时它还不存在；chown 失败被兜底静默吞掉 | 之前那轮"实测通过"是因为测试机上 `telemt` 账号早已存在，**首次安装这条路径从来没被测过**。`|| 一个看起来正常的降级` 会把错误悄悄变成症状；用户创建挪到写配置之前，chown 失败直接报错并回滚 |
+| `deploy-telemt.sh` 完全不能用，报 `TOML 结构有问题` 后退出 | secret 用 `printf >> "$CONF"` 追加到文件**末尾**，而模板末尾是限制段表。脚本自己的守卫（"最后一个表头必须是 `[access.users]`"）检出并中止——守卫是对的，写法是错的 | 往 TOML 里写值要按表定位插入，"末尾这个表恰好对"不能当设计。改成 awk 定位 `[access.users]` 表头插入，并用表作用域的 awk 断言"里面正好 1 条 secret" |
+| 换个用户名就起不来：`access.user_quota_periods.me requires an existing user with a positive data quota`，systemd 每 3 秒一轮重启 | 配置模板把限制段**预填成 `me`**，而 secret 是按 `USER_NAME=acct5` 写的，两边用户名不一致 | 模板里不要预填与身份绑定的值：改成整段注释 + 由 `apply-limits.sh` 按用户名生成。同时补了 `ops/check-config.sh`，在重启前就查出这类不一致，不用去 journalctl 里捞 |
+| 安装器装好后接着跑 `apply-limits.sh` → 出现两份 `[access.user_data_quota]` → 拒绝启动 | 幂等标记只有 `apply-limits.sh` 会写，安装器写的限制段没有标记，"截到标记行为止"找不到段落，于是追加出第二份 | 多个脚本共写同一份文件，必须有**共享的归属约定**：同一条标记行，两边注释互指。另外 `apply-limits.sh` 改成先在管道里预览"截完之后还残留什么"，不通过就原样退出，绝不留下改了一半的配置 |
+| `deploy-telemt.sh` 活都干完了却 exit 1；重跑时报 `SECRET_USER: unbound variable` | `set -euo pipefail` + `VAR=$(grep ... \| head -1)`：模板里 `public_host` 是注释掉的，grep 返回 1，`pipefail` 把非零传给赋值 → 脚本当场死；另一处变量只在 if 分支赋值，else 分支引用就撞 `set -u` | "没匹配到"在这些位置是**有默认值的正常分支**，不该被 `set -e` 当致命错误。这类取值统一走 `grab()`（`"$@" \|\| true`）；两个分支都要保证变量被赋值 |
+
+顺带做的调整：
+
+- 新增 `ops/check-config.sh`：重启前的配置体检，`FATAL`/`WARN` 两级。实测既能放过正常配置（且不误报），也能抓出幽灵用户、缺正配额、`tls = true`、配置 world 可读、重复表头这五类
+- 新增 `--run-user`，并让服务账号默认等于服务名：多个实例共用一个系统账号时，`root:<账号> 0640` 挡不住实例之间互读 secret，那是假隔离
+- `--help` 改成按注释块边界输出（原来 `sed -n '2,20p'` 会把 `set -uo pipefail` 和变量默认值一起打出来）
+- 部署时复制模板用 `( umask 0177; cp ... )`，且先 `chgrp` 后 `chmod`：避免"即将含 secret 的配置"在 chmod 之前存在同机可读窗口
+- `check-live.sh` 里内网客户端 IP 改成命令行参数；`diag-egress.sh`/`flap-monitor.sh` 里"已知被过滤"这类**只在那个机房成立**的断言改成中性描述，并补上"ready 有缓存成分"的提醒
+
+### 一条被纠正的文档错误：限制生效的判据
+
+之前写的是"生效确认看 `limits.effective`"。实测发现**限速和配额根本不在 `limits.effective` 里**，那里只有 `max_tcp_conns` 与 `max_unique_ips`：
+
+```
+"username":"acct6"
+"max_tcp_conns":6
+"data_quota_bytes":21474836480        ← 键名带 _bytes，不是 data_quota
+"quota_period":"weekly"
+"rate_limit_up_bps":5000000           ← 前缀是 rate_limit_，不是裸 up_bps
+"rate_limit_down_bps":25000000
+"limits":{"desired":{...},"effective":{"max_tcp_conns":{"value":6,"origin":"user_override"}, ...}}
+```
+
+按 `data_quota` 或 `down_bps` 去 grep，会得出"限制没生效"的假结论 —— 我自己就差点信了这个假结论，是断言的期望值恰好写成了正确键名才对不上的。**断言失败时先怀疑判据本身，再怀疑程序**：这一轮的 3 个"FAIL"里有两个属于此类（`grep -c` 数了 2 行而断言写死 1；服务日志里也打了一遍链接），只有第三个是脚本真坏了。

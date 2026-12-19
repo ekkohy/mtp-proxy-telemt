@@ -1,0 +1,93 @@
+# ============================================================================
+#  telemt 配置 —— 无 TLS 模式（Classic + Secure），全程不含任何 TLS 成分
+#  放到 VPS 的 /etc/telemt/telemt.toml
+# ============================================================================
+
+[general]
+# 走 Telegram 官方 middle-end，这是正常工作方式，也支持 ad_tag
+# 但它依赖出站到 149.154.175.100:8888。部分机房/内网出口把这个端口静默丢弃
+# （超时而非拒绝），后果是 12 台 ME 全部 alive=0、每 900s 重试一轮并刷 WARN，
+# 最终还是靠 Direct fallback 跑。先测一下：
+#   timeout 8 bash -c 'echo > /dev/tcp/149.154.175.100/8888' && echo OK || echo BLOCKED
+# 不通就把下面改成 false，直接走 DC 直连（443 出站的 obfuscated2）。
+use_middle_proxy = true
+
+# debug | verbose | normal | silent
+log_level = "normal"
+
+# ==== 核心：协议模式开关 ====
+[general.modes]
+# 无前缀 secret。纯 MTProto tag 混淆，连接开头没有任何假 TLS 握手字节。
+# 默认关掉：telemt 自己会为此打一条 WARN（"Classic mode is vulnerable to DPI
+# detection; enable only for legacy clients"），而且少了 secure 的随机包长填充。
+# 只有要给很老的客户端兼容时才设 true。
+classic = false
+# dd 前缀 secret。同样没有 TLS，但额外做随机包长填充，
+# 用来打散包长分布 —— 没有 fake TLS 时，这一项比纯 classic 更抗 DPI 特征识别。
+# 接入选这个：secret 前加 "dd"。
+secure  = true
+# 关掉 fake TLS / SNI 伪装整个子系统。这就是你要的「连伪装外观也不要」。
+tls     = false
+
+[general.links]
+show = "*"
+# public_host = "你的IP或域名"    # 生成 tg:// 链接时用
+# public_port = 8443
+
+[server]
+# 注意：既然不做 fake TLS，就不要监听 443。
+# 443 上跑非 TLS 的高熵流量，本身就是 DPI 眼里的强异常信号，反而更容易被掐。
+# 用一个非标准端口，只依赖载荷层的混淆。
+port = 8443
+
+[[server.listeners]]
+ip = "0.0.0.0"
+
+# 控制 API，只绑回环，别暴露到公网
+[server.api]
+enabled = true
+listen = "127.0.0.1:9091"
+whitelist = ["127.0.0.1/32", "::1/128"]
+
+[censorship]
+# 关掉「把不认识的连接转发到真网站」的诱饵功能，以及真实 TLS 记录仿真。
+# 这两项是为 fake TLS 服务的，tls = false 时留着只会引入多余的对外 TLS。
+mask = false
+tls_emulation = false
+
+# ==== 接入凭据：用户名 = 32 位十六进制 secret ====
+# 生成： head -c 16 /dev/urandom | xxd -p
+[access.users]
+# me = "00000000000000000000000000000000"
+
+# ==== 使用限制（可选，默认整段注释）====
+# 为什么默认注释掉而不是预填好：这些表的键是**用户名**，必须与 [access.users] 里存在的
+# 用户一一对应。模板若预填 me = 8 而你的用户实际叫 alice，telemt 会直接拒绝启动：
+#   Config error: access.user_quota_periods.me requires an existing user with a positive data quota
+# 表现是 systemd 每 3 秒一轮的重启循环，原因只藏在日志里。
+# 两种正确做法：把下面的用户名改成你的真实用户再取消注释；或者直接用 ops/apply-limits.sh
+# （它按你给的用户名生成这些段落，可重复运行，失败自动回滚）。
+#
+# 结构要点（源码 src/config/types/access.rs）：这些是 [access] 下的独立 map，键是用户名，
+# **不是** [access.users] 的内联字段。写成 me = { max_tcp_conns = 8 } 不报错，但也完全不生效。
+# 改完先 cp -a 备份再 systemctl restart，然后用
+#   curl -s http://127.0.0.1:9091/v1/users
+# 看 limits.effective 确认生效（origin 应是 user_override）。
+# 也可以提前用 ops/check-config.sh 检查这份配置会不会因为限制段与用户不一致而拒绝启动。
+#
+# [access.user_max_tcp_conns]     # 单用户并发 TCP。Telegram 正常 2~4 条（主连接+媒体连接），8 留余量
+# me = 8
+#
+# [access.user_max_unique_ips]    # 同一 secret 允许的不同来源 IP 数。默认 ActiveWindow（只数当前活跃 IP），
+#                                 # 另有 TimeWindow / Combined，配合 access.user_max_unique_ips_window_secs
+# me = 3
+#
+# [access.user_data_quota]        # 流量配额（字节），100 GiB = 107374182400
+# me = 107374182400
+#
+# [access.user_quota_periods]     # 只接受 daily / weekly / monthly（按 UTC 边界重置）
+# me = "monthly"                  # 硬校验：这里的用户必须同时有正的 user_data_quota，否则拒绝启动
+#
+# [access.user_rate_limits.me]    # 单位 bit/s，0 = 该方向不限。目的是别让用户打满小机器
+# up_bps = 10000000
+# down_bps = 50000000

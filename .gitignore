@@ -1,0 +1,26 @@
+# 构建产物：仓库不放二进制，产物走 Release
+dist/
+artifacts/
+*.sha256
+telemt-*-x86_64-linux-musl-static
+install-telemt-bundled.sh
+
+# 真实部署配置里含 secret，永远不要提交
+telemt.toml
+!config/telemt.toml.example
+*.bak
+*.bak.*
+*.limit.json
+beobachten.txt
+
+# 打包/测试中间物
+.pack-check.tmp
+*.tmp
+payload.*
+
+# 编辑器与系统噪声
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
