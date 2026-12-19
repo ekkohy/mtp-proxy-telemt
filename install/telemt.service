@@ -1,0 +1,31 @@
+[Unit]
+Description=telemt MTProxy (classic/secure, no TLS)
+Documentation=https://github.com/telemt/telemt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=telemt
+Group=telemt
+# ProtectSystem=strict 把 / 挂成只读，telemt 会往工作目录写 beobachten.txt 快照
+# 并报 "Read-only file system" 警告。给它一个明确可写的工作目录。
+WorkingDirectory=/var/lib/telemt
+ExecStart=/usr/local/bin/telemt run /etc/telemt/telemt.toml
+Restart=on-failure
+RestartSec=3
+
+LimitNOFILE=1048576
+
+# 8443 这类高位端口其实不需要；留着是为了你以后想换回 443 时不用改 unit
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/telemt
+
+[Install]
+WantedBy=multi-user.target

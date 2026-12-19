@@ -1,0 +1,346 @@
+# mtp-proxy-telemt —— 完全无 TLS 的 MTProxy 部署套件
+
+给 Telegram 用的 MTProxy（MTProto 代理）的一键安装、构建与运维脚本套件，基于上游 [telemt](https://github.com/telemt/telemt)。本项目的定位很窄：**把「一个字节都不含 TLS、连 fake TLS 伪装外观都不要」这种部署做对、做可复现、做可验证**。
+
+> **非官方声明**：本项目不是 Telemt 官方项目，与 Telemt 维护者无任何关系，也不代表他们。"telemt" 名称仅用于描述所部署的上游软件。上游程序受 [TELEMT Public License](docs/UPSTREAM-LICENSE.md) 约束，本项目自带的脚本与文档用 [MIT](LICENSE)。见文末[许可与归属](#许可与归属)。
+
+## 目录
+
+- [它解决什么问题](#它解决什么问题)
+- [快速开始](#快速开始)
+- [安装器的全部选项](#安装器的全部选项)
+- [单文件安装器是怎么造出来的](#单文件安装器是怎么造出来的)
+- [客户端接入](#客户端接入)
+- [几个反直觉但重要的设计决定](#几个反直觉但重要的设计决定)
+- [怎么确认「真的没有 TLS」和「真的在转发」](#怎么确认真的没有-tls和真的在转发)
+- [使用限制](#使用限制)
+- [从源码构建](#从源码构建)
+- [排障速查](#排障速查)
+- [实测到什么程度 / 没测什么](#实测到什么程度--没测什么)
+- [目录结构](#目录结构)
+- [许可与归属](#许可与归属)
+
+## 它解决什么问题
+
+MTProxy 生态里绝大多数现成方案默认带 fake TLS：代理端口对外表现得像 TLS 握手，用 `openssl s_client` 一连就能连上，借此躲过 DPI。这个设计很好，但它有个副作用——**你的端口在被动探测下长得像 HTTPS**。
+
+有些场景需要相反的性质：宁可牺牲这层伪装，也不要任何 TLS 外观。这时要的是：
+
+- **Classic 模式**：MTProto 混淆，secret 无前缀
+- **Secure 模式**：MTProto 混淆 + 随机包长填充，secret 带 `dd` 前缀
+- **`tls = false`**：不启用 fake TLS
+- **`mask = false` + `tls_emulation = false`**：关掉"把不认识的连接转发到真网站"的诱饵，以及 TLS 记录仿真 —— 这两项是给 fake TLS 配套的，`tls = false` 时留着只会引入多余的对外 TLS
+
+本仓库把这套配置、部署、验证、加固的全部细节固化成脚本。核心判据是可验证的：在代理端口上执行 `openssl s_client` 必须**握手失败**（报 `unexpected eof while reading` 而不是拿到证书）。
+
+## 快速开始
+
+目标机是 x86_64 Linux（任何发行版，不需要 glibc/musl 运行库、不需要 zlib）。
+
+```bash
+# 1. 取回单文件安装器（自带静态二进制，约 28MB）
+#    从 Releases 下载，或从源码构建产物
+wget https://github.com/OWNER/mtp-proxy-telemt/releases/latest/download/install-telemt-bundled.sh
+
+# 2. 跑它（需要 root）
+sudo bash install-telemt-bundled.sh
+```
+
+然后一路回车即可 —— 中括号里是默认值，直接回车就用默认值。结束后它会打印出你可以直接用的 `tg://proxy?...` 链接。
+
+想非交互（批量、CI、Ansible）：
+
+```bash
+sudo bash install-telemt-bundled.sh --yes --port 9443 --mode secure \
+     --public-host proxy.example.com --quota-gb 200 --max-ips 5 --down-mbps 30
+```
+
+不想用打包版（自己从 [Releases](../../releases) 拿裸二进制，或自己编译）：
+
+```bash
+# install-telemt.sh 会在自己所在目录找 telemt-*-x86_64-linux-musl-static
+cp install/install-telemt.sh telemt-3.5.17-x86_64-linux-musl-static /tmp/
+sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-static
+```
+
+它会做：环境检查（架构、systemd、静态性）→ 收集配置 → 端口占用预检 → 探测 middle-end 可达性 → 写配置（备份旧配置，失败自动回滚）→ 装二进制（先 `install` 到 `.new` 再 `mv`，避免 `ETXTBSY`）→ 装 systemd 单元（含沙箱加固）→ 启动并轮询等待端口监听 → TLS 反验 + 健康检查 → 打印接入链接。
+
+## 安装器的全部选项
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--port` | `8443` | 监听端口。<1024 时会自动给单元加 `CAP_NET_BIND_SERVICE` |
+| `--listen` | `0.0.0.0` | 绑定地址 |
+| `--mode` | `secure` | `secure` / `secure+classic` / `classic`，三档都保持 `tls = false` |
+| `--user` | `me` | 配置里的用户名（TOML 中的键，仅用于管理，不出现在接入链接里） |
+| `--run-user` | = `--service` | 运行服务的系统账号，不存在则新建。默认与服务同名，这样多个实例不会共用账号、互相读得到对方的 secret |
+| `--secret` | 随机 | 32 位十六进制。裸 secret；`secure` 模式对外用的链接自动带 `dd` 前缀 |
+| `--public-host` | 自动探测 | 客户端要连的地址（IP 或域名）。自动探测顺序：本机路由源地址 → `ifconfig.me` → `hostname -I` |
+| `--max-conns` | `8` | 单用户并发 TCP 上限 |
+| `--max-ips` | `3` | 同一 secret 允许的不同来源 IP 数 |
+| `--quota-gb` / `--quota-period` | `100` / `monthly` | 流量配额与重置日历（`daily`/`weekly`/`monthly`/`none`） |
+| `--up-mbps` / `--down-mbps` | `10` / `50` | 限速，`0` = 该方向不限 |
+| `--no-limits` | — | 完全不加使用限制 |
+| `--api-port` / `--no-api` | `9091` / — | 控制 API 端口（只绑 `127.0.0.1`），`0` 或 `--no-api` 关闭 |
+| `--no-systemd` | — | 不装 systemd 单元，用 `setsid` 直接起（`/var/log/telemt.out`） |
+| `--prefix` | `/` | 隔离安装到别的前缀（造测试实例用，不动主实例） |
+| `--service` | `telemt` | systemd 服务名 |
+| `--binary` | 自动定位 | 指定静态二进制；优先级高于内置负载与同目录查找 |
+| `--dry-run` | — | 走到"将写入的配置"摘要就停，不落盘、不装 unit |
+| `--yes` | — | 非交互。标准输入不是终端时会自动切到这个模式，避免 SSH 管道执行卡死 |
+
+失败时它会**自动回滚配置**：有旧配置就还原并重启旧配置；全新安装失败则删掉新配置并 `disable` 服务，不留一个一直重启失败的单元在那儿刷日志。
+
+## 单文件安装器是怎么造出来的
+
+```bash
+bash install/pack-install.sh install/install-telemt.sh \
+     telemt-3.5.17-x86_64-linux-musl-static install-telemt-bundled.sh
+```
+
+原理：把二进制 `base64 -w 76` 后追加到脚本末尾，每行加 `# ` 前缀（纯注释，所以 `bash -n` 整文件仍可校验），正文在负载前显式 `exit 0`（正常执行永不到达负载）。打包器自检三条：产物过 `bash -n`；解出的负载 SHA256 必须等于原二进制；正文用 `cmp -n` 按字节确认与源脚本一致。任何一条不过就删掉产物不交给你。
+
+安装时脚本自己 `awk` 摘出负载、`base64 -d` 解到 `mktemp`、`trap` 清理。
+
+## 客户端接入
+
+安装完直接用它打印的链接。手工构造：
+
+```
+tg://proxy?server=<地址>&port=<端口>&secret=<secret>
+https://t.me/proxy?server=<地址>&port=<端口>&secret=<secret>   ← 网页版同参数
+```
+
+secret 形式与模式对应：
+
+- `secure`：`dd` + 32 位十六进制，例如 `dd0011...`
+- `classic`：裸 32 位十六进制，无前缀
+- `secure+classic`：两种都能连
+
+**注意**：如果你只开了 `secure`，那条无前缀的 classic 链接是连不上的 —— 本套件打印链接时只打实际启用的模式，不打做样子的那条。
+
+## 几个反直觉但重要的设计决定
+
+### 1. 为什么默认端口是 8443 而不是 443
+
+既然不做 fake TLS，端口上跑的就是**非 TLS 的高熵流量**。把它放在 443 反而是一个强异常：被动观测者只需发现"443 端口上做的不是 TLS 握手"就能定性。放在 8443 这种高位端口，异常性低得多。要换端口用 `--port`。
+
+### 2. `tls = false` 还不够，另外两项也要关
+
+```toml
+[general.modes]
+tls = false
+
+[censorship]
+mask = false            # 不把不认识的连接转发到某个真网站当诱饵
+tls_emulation = false   # 不伪造 TLS 记录层外观
+```
+
+后两项存在的意义就是 fake TLS。留着它们，"无 TLS"就不成立 —— 代理会对外发出真实的 TLS 记录。
+
+### 3. 为什么默认 Direct 直连 DC，而不是 middle-end
+
+MTProxy 的 middle-end 走 `149.154.x.x:8888`。很多机房出口会静默丢弃这个端口：表现是超时而不是拒绝，于是 telemt 每 900 秒重试一轮 ME 初始化、ME 池全 `alive=0`、日志被 WARN 刷屏，最终还是靠 Direct fallback 在跑。
+
+所以安装器会**逐个候选地址实测 8888**（不能拿单个 IP 外推），全不通就显式写 `use_middle_proxy = false`。
+
+### 4. 限制字段不是 `[access.users]` 的内联字段
+
+这是最容易写错的地方（依据 `src/config/types/access.rs`）：
+
+```toml
+# 错误：不会生效，也不报错
+[access.users]
+me = { max_tcp_conns = 8 }
+
+# 正确：[access] 下的并列 map，键是用户名
+[access.user_max_tcp_conns]
+me = 8
+```
+
+还有两条会导致**启动失败**的硬约束：`user_quota_periods.<user>` 要求该用户存在且有正的 `user_data_quota.<user>`；`UserQuotaPeriod` 是 `#[serde(rename_all = "lowercase")]`，写 `"Monthly"` 会解析失败。
+
+### 5. 含 secret 的配置文件的正确权限是 `0640 root:telemt`
+
+两种常见错法都会出事：
+
+- `0644 root:root` —— 服务能读（所以"看起来正常"），但同机任何账号都能读走你的 secret
+- `0640 root:root` —— 服务用户读不到，`Config error: Permission denied (os error 13)`，systemd 反复 `1/FAILURE` 重启
+
+要特别小心 `awk > tmp && mv tmp conf` 这种改写方式：`mv` 换 inode，mode/group 会被重置成默认 `0644 root:root`，把部署时的收紧静默抹掉，而且没有任何表面症状。改配置前先 `stat` 记下、改完还原。备份文件同样含 secret，也要收紧。
+
+## 怎么确认「真的没有 TLS」和「真的在转发」
+
+两个方向都要验，缺一个都可能得出假结论。
+
+**没有 TLS**（顺序很重要：必须等端口已经 `LISTENING` 再测，否则「连接被拒绝」也会让握手失败，那是假阳性）：
+
+```bash
+printf 'Q' | openssl s_client -connect 127.0.0.1:8443
+# 期望：握手失败，error:0A000126:SSL routines::unexpected eof while reading
+# 如果拿到证书 → tls 没关掉，检查 [general.modes] 与 [censorship]
+```
+
+**在转发**：不要看连接数，看字节。`ops/tools/traffic-delta.sh` 用 `ss -ti` 的 `bytes_sent` / `bytes_received` 做 15 秒差值，两侧对照：
+
+```
+[客户端 <-> 代理 :8443]        发Δ=5694  收Δ= 781
+[代理 -> Telegram DC :443]     发Δ= 781  收Δ=5694      ← 交叉精确相等，说明在中转
+```
+
+一个技巧性细节：`ss` 过滤器左括号后**必须有空格**（`'( sport = :8443 )'`），写成 `'(sport = :8443)'` 会解析失败；而如果你顺手加了 `2>/dev/null`，就会把解析错误吞成"零连接"的假结论。
+
+**还有第三条**：怀疑"是代理坏了还是网络坏了"时，必须同时测目标服务、对照组、本机资源三类。只测目标服务就把锅甩给程序 —— 这是本项目踩过的真实弯路，见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md)。`ops/tools/diag-egress.sh` 和 `flap-monitor.sh` 就是这套流程。
+
+## 使用限制
+
+```bash
+sudo bash ops/apply-limits.sh                                    # 默认值
+sudo USER_NAME=alice QUOTA_GB=200 PORT=9443 API_PORT=9091 bash ops/apply-limits.sh
+```
+
+它会备份 → 按标记截掉上一次写入的段落（可重复运行，不产生 TOML 重复表）→ 追加新限制 → 还原文件权限 → 重启，**90 秒内没进 LISTENING 就自动回滚**。
+
+生效确认要看 API 返回，但**不同限制项在 JSON 里的位置不一样**（这是实测出来的，别只盯 `limits.effective`，限速和配额根本不在那里）：
+
+```bash
+curl -s http://127.0.0.1:9091/v1/users | tr ',' '\n' \
+  | grep -E 'username|max_tcp_conns|max_unique_ips|data_quota_bytes|quota_period|rate_limit_'
+#   "username":"me"
+#   "max_tcp_conns":8              ← 顶层：期望值
+#   "data_quota_bytes":107374182400 ← 顶层：配额（注意键名带 _bytes，不是 data_quota）
+#   "quota_period":"monthly"        ← 顶层
+#   "rate_limit_up_bps":10000000    ← 顶层：限速（注意前缀 rate_limit_，不是裸 up_bps）
+#   "rate_limit_down_bps":50000000
+#   "limits":{"desired":{...},"effective":{"max_tcp_conns":{"value":8,"origin":"user_override"},
+#                                        "max_unique_ips":{"value":3,"origin":"user_override"}}}
+```
+
+`limits.effective` 目前只覆盖 `max_tcp_conns` 与 `max_unique_ips` 两项；限速和配额以顶层字段为准。`origin: user_override` 表示是用户级覆盖而不是继承全局（全局 `user_max_*_global_each` 默认 `0` = 不限）。
+
+### 限制段的归属约定（两个脚本共用一条标记）
+
+`install/install-telemt.sh` 与 `ops/apply-limits.sh` 都会往配置里写限制段。为了避免两者互相追加出两份表，它们共用同一条标记行：
+
+```toml
+# ==== 使用限制（apply-limits） ====
+```
+
+`apply-limits.sh` 的幂等做法是"截到标记行为止"再重写，于是：
+
+- 安装器写过的限制段带这条标记 → `apply-limits.sh` 会**替换**它，不会产生重复表
+- 你手写的限制段没有标记 → `apply-limits.sh` 会**停手报错**（配置一字未动），而不是追加出第二份 `[access.user_data_quota]`。把标记加在你那段前面，或者删掉你那段让它重新生成
+
+这条约定是被实测逼出来的：早期安装器不写标记，"装完再用 apply-limits 调限制"就会追加出重复表，telemt 直接拒绝启动，现象是 systemd 每 3 秒一轮重启。
+
+### 配置模板为什么不预填限制段
+
+限制表的键是**用户名**，必须与 `[access.users]` 里存在的用户一致。模板若预填 `me = 8` 而你的用户叫 `alice`，telemt 会拒绝启动：
+
+```
+Config error: access.user_quota_periods.me requires an existing user with a positive data quota
+```
+
+所以模板里的限制段整段注释掉了，要用的时候改好用户名再取消注释，或者直接用 `apply-limits.sh USER_NAME=<你的名字>` 生成。
+
+### 重启前先体检
+
+```bash
+sudo bash ops/check-config.sh                    # 默认 /etc/telemt/telemt.toml
+sudo bash ops/check-config.sh /etc/telemt/x.toml
+```
+
+`FATAL` = 会让 telemt 拒绝启动或违反无 TLS 要求：限制表引用了 `[access.users]` 里不存在的用户、设了配额周期却没有正配额、`classic/secure/tls` 全 false、`[access.users]` 里没有合法 secret、同名表头重复、控制 API 绑在非回环地址、`tls = true`。
+`WARN` = 不致命但值得处理：配置被其他用户可读、端口落在低位（尤其 443）、`mask`/`tls_emulation` 开着、`classic` 开着。
+
+`deploy-telemt.sh` 与 `apply-limits.sh` 会在重启前自动跑它，不通过就不重启（`apply-limits.sh` 还会把配置还原回改动前）。这类错误只出现在日志里、现象却是无限重启，先跑体检比猜快。
+
+控制 API 可用的端点（3.5.17 实测）：`/v1/health`、`/v1/health/ready`、`/v1/users`、`/v1/stats/upstreams`。`/metrics`、`/v1/stats`、`/v1/upstreams` 是 404 —— 别按它们判断服务坏了。
+
+## 从源码构建
+
+产物是 `x86_64-unknown-linux-musl` 静态单文件，不依赖 glibc / musl libc / 任何 `.so`，扔 Ubuntu、CentOS、Alpine 都能跑。
+
+```bash
+sudo bash build/build-telemt.sh                # 跟默认分支
+REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于复现
+```
+
+脚本会装依赖（`build-essential`、`musl-tools`、rustup）、加 musl target、编译，然后用 `file` / `ldd` / `readelf -d` 三重验证静态性 —— **验证不通过就直接失败退出，不把半成品交给你**（`file` 是可选依赖，精简系统上没有就把判断交给 `readelf -d` 查 `NEEDED`，再用 ELF 魔数兜底）。
+
+> telemt 的 `Cargo.toml` 里 `lto = "fat"` + `codegen-units = 1`，在 ≤1GB 内存的机器上容易 OOM。脚本会自动降级成 `lto=thin` 重试，功能一致，体积略大。
+
+已验证的可复现性：同一 commit 删掉 target 全量重编，产物 SHA256 逐字节相同。
+
+## 排障速查
+
+| 现象 | 原因与处理 |
+|---|---|
+| `/v1/health/ready` 报 `ready:true`，但客户端连不上 | `ready` 有缓存成分。用原始 TCP 探测各 DC 的 443 交叉验证（`ops/tools/diag-egress.sh`）。实测出现过 `ready:true` 而四个 DC 原始探测全超时 |
+| `ready:false` + `reason:"no_healthy_upstreams"` | 到 Telegram 的出站真的不通。先分清是 Telegram 被针对、整机出网挂、还是本机资源耗尽（`diag-egress.sh` 一次测完三类）。路径恢复后代理与客户端通常自行自愈，不需要干预 |
+| `Config error: Permission denied (os error 13)` | 配置权限错，见上面第 5 条 |
+| `Config error: access.user_quota_periods.X requires ... positive data quota` 或类似"requires an existing user" | `[access.user_*]` 里的用户名在 `[access.users]` 里不存在，或设了周期却没给正配额。跑 `ops/check-config.sh` 会直接指出是哪张表哪个用户 |
+| 启动就 `TOML parse error` / 重复表定义 | 同名表被写进去两次（典型：手写的限制段 + 脚本追加的一段）。`ops/check-config.sh` 会列出重复表头；处理办法见「限制段的归属约定」 |
+| systemd 每 3 秒重启一轮（`status=1/FAILURE` 循环） | 几乎都是配置让 telemt 拒绝启动。先 `bash ops/check-config.sh <配置>`，别急着重启 |
+| systemd `203/EXEC` 反复重启 | 二进制没装上或路径不对。`ls -l` 确认文件存在且可执行；先 `systemctl stop` 再排查，别让它在 `Restart=on-failure` 里刷日志 |
+| ME 池每 900s 刷 WARN | 8888 被过滤，显式 `use_middle_proxy = false` |
+| 启动日志出现 "memory reclaim pressure exceeded" + 缓冲预算 ≈ 物理内存 | 小内存机器（1GB 级）上直连模式的缓冲预算与物理内存同量级，导致回收 churn。属性能调优问题，不是故障 |
+| 端口上做不出 TLS 握手，但客户端也连不上 | 先确认端口已 `LISTENING`。没监听时的"连接被拒绝"会让 TLS 反验看起来"通过" |
+| `[general.modes]` 三项全 false | 这个端口不接受任何客户端，安装器会检出并报错 |
+| `journalctl` 里握手日志有 `proto=Secure tls=false` | 这就是期望状态 |
+
+## 实测到什么程度 / 没测什么
+
+**已实测通过**（真实 Debian 13 机器 + 真实手机客户端 + 隔离实例回归）：
+
+- 静态单文件在裸环境直接运行，无需任何运行库
+- 端到端转发：客户端与 DC 两侧 `ss -ti` 字节差值逐连接交叉相等
+- `secure` / `secure+classic` 两档握手与链接可用；TLS 反验稳定失败（`unexpected eof while reading`）
+- 安装器的交互模式（含非法输入被拒并重问）、非交互、`--dry-run`、`--help`、单文件自解压、同端口重配置、失败回滚与清理
+- **全新服务账号的首次安装路径**（账号不存在 → 建号 → 配置 `0640 root:<账号>` → 服务可读、其他用户不可读 → `active` 且 `NRestarts=0`），以及同一实例重配置
+- 跨脚本衔接：安装器装完再跑 `apply-limits.sh` 调整限制，不产生重复表、限制进入 API 回报、配置权限不被改坏；对"没有标记的手写限制段"会拒绝执行且配置一字未动
+- `deploy-telemt.sh` 首次部署与重复部署（沿用 secret、不重复写、按模式打印链接）
+- `check-config.sh` 的正反两向：正常配置返回 0 且不误报；坏配置返回 1 并逐条指出幽灵用户、缺正配额、`tls = true`、world 可读、重复表头
+- 单文件安装器经 Windows ↔ Linux 传输后，内置负载解出 SHA256 与源二进制一致
+- 构建可复现（同 commit 重编产物逐字节相同）
+
+**未实测**：
+
+- 限制项的**实际拦截动作** —— 触发 `max_unique_ips` 需要 4 个不同来源 IP，触发 `max_tcp_conns` 需要 8 个合法 MTProto 会话，测试环境造不出。已验证到的是配置被正确解析、值出现在 API 回报里（限速与配额在顶层字段，并发与来源 IP 数在 `limits.effective` 且 `origin:user_override`）、服务正常承载既有会话
+- 配额累计是否真的在执行 —— `/v1/users` 只暴露配额上限，读不到已用量
+- `classic` 单独模式、真实公网 IP 下的长期表现、高并发下的性能边界
+
+详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) —— 那是一份完整的工作记录，包括走过的弯路和被推翻的结论。
+
+## 目录结构
+
+```
+build/build-telemt.sh        构建静态二进制（含静态性三重验证）
+install/install-telemt.sh    引导式安装器（交互 / 非交互）
+install/pack-install.sh      把二进制塞进安装器，产出单文件版
+install/deploy-telemt.sh     对已有实例做重部署的窄路径
+install/telemt.service       systemd 单元模板（含沙箱加固）
+config/telemt.toml.example   配置模板（secure-only、无 TLS、含限制段说明）
+ops/apply-limits.sh          加/改使用限制（幂等、带自动回滚）
+ops/check-config.sh          配置体检：重启之前查出"会让服务起不来"的问题
+ops/tools/*.sh               验证与排障脚本
+docs/BUILD-NOTES.md          完整构建与部署记录、被推翻的结论、踩坑汇总
+docs/UPSTREAM-LICENSE.md     上游许可原文与合规说明
+LICENSE                      本项目脚本与文档（MIT）
+```
+
+## 许可与归属
+
+- **本项目**（脚本、配置模板、文档）：[MIT](LICENSE)
+- **上游 telemt**（程序本体、由它编译出的二进制）：[TELEMT Public License v3.3](docs/UPSTREAM-LICENSE.md)，原文转录见该文件。上游仓库 <https://github.com/telemt/telemt>，本项目使用的源码版本为 tag `3.5.17`（`dac7aee`），**未修改任何上游代码**
+- Releases 里的二进制是上述未修改源码的编译产物，其 SHA256 与构建方法一并公开，便于你复现验证
+- 本仓库与本项目名称不表示、也不暗示 Telemt 官方来源或背书
+
+如果你把这个代理用于对外提供服务，请注意上游许可第 7 条：应在服务文档、描述或"关于"页等用户可见处为 Telemt 署名（且不得暗示官方背书）。
+
+## 免责声明
+
+- 代码按"现状"提供，无担保。请自行审阅后再在生产环境使用
+- **secret 即访问凭据**：配置文件与备份文件权限保持 `0640`/`600`，别把它贴进 issue 或日志；怀疑泄露就换 secret（客户端重新导入链接即可）
+- 使用代理请遵守你所在司法辖区与机房/云服务商的服务条款，责任由使用者自行承担
+- 部署完成后建议把 root 登录改为密钥认证，别用密码
