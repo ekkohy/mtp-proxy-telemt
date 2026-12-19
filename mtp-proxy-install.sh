@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # 一行安装引导器（专为 curl ... | sudo bash 设计）：
 #
-#   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh | sudo bash
+#   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh | sudo bash
 #
 # 想改端口/限速，把参数从 -s -- 后面传进去（下面这些都可以任意组合，装完再改也行）：
 #
-#   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh \
+#   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh \
 #     | sudo bash -s -- --port 20123 --down-mbps 30 --max-ips 5
 #
 # 想装指定版本（不跟 latest）：
 #
-#   curl -fsSL .../releases/latest/download/install.sh | sudo TELEMT_TAG=v1.0.0 bash
+#   curl -fsSL .../releases/latest/download/mtp-proxy-install.sh | sudo TELEMT_TAG=v1.0.0 bash
 #
 # 它只做三件事：把 28MB 单文件安装器下到临时目录 → 用同一个 Release 的 SHA256SUMS.txt 校验
 # → 把标准输入接回终端后交给安装器。为什么要有这一层：直接 curl|bash 那 28MB 就没法校验，
@@ -24,7 +24,10 @@ set -euo pipefail
 REPO=${TELEMT_REPO:-ekkohy/mtp-proxy-telemt}
 BASE=${TELEMT_BASE:-https://github.com/$REPO/releases}   # 内网镜像/离线场景可整体换成 file:/// 或 http://内网/
 TAG=${TELEMT_TAG:-latest}
-ASSET=${TELEMT_ASSET:-install-telemt-bundled.sh}
+ASSET=${TELEMT_ASSET:-}
+# 资产名统一带 mtp-proxy- 前缀。改名之前的 Release（v1.0.0/v1.0.1）里是无前缀的旧名，
+# 而这里默认取 latest —— 留一个旧名候选，让"钉住旧 tag"（TELEMT_TAG=v1.0.0）也能装。
+ASSET_CANDIDATES=${TELEMT_ASSET_CANDIDATES:-'mtp-proxy-install-bundled.sh install-telemt-bundled.sh'}
 SUMS=SHA256SUMS.txt
 
 # --help 不该为了看说明先下载 28MB，直接短路
@@ -33,7 +36,7 @@ for _a in "$@"; do
     --help|-h)
       echo '本脚本是一行安装引导器：下载单文件安装器、校验 SHA256，然后交给它。'
       echo '全部安装参数见 README 的「安装器的全部选项」；想看来自主安装器的完整 --help，'
-      echo '可以先只下载它：curl -fsSL <发布地址>/install-telemt-bundled.sh -o i.sh && bash i.sh --help'
+      echo '可以先只下载它：curl -fsSL <发布地址>/mtp-proxy-install-bundled.sh -o i.sh && bash i.sh --help'
       echo '常用：--port <端口> --api-port <端口|0> --mode secure|secure+classic|classic'
       echo '      --public-host <地址> --down-mbps N --up-mbps N --max-conns N --max-ips N'
       echo '      --quota-gb N --quota-period monthly|weekly|daily|none --no-limits --new-secret'
@@ -79,8 +82,22 @@ cleanup() { [ "$KEEP" = no ] && rm -rf "$DL" || true; }
 trap cleanup EXIT
 mkdir -p "$DL"
 
-note "下载 $ASSET（约 28MB，内含静态编译的 telemt）"
-fetch "$(url "$ASSET")" "$DL/$ASSET" || die "下载失败：$(url "$ASSET")"
+# 候选按顺序试：新名优先，旧名兜底；显式给了 TELEMT_ASSET 就只试那一个
+note "下载单文件安装器（约 28MB，内含静态编译的 telemt）"
+if [ -n "$ASSET" ]; then ASSET_CANDIDATES=$ASSET; fi
+picked=''
+tried=''
+for cand in $ASSET_CANDIDATES; do
+  tried="$tried $(url "$cand")"
+  if fetch "$(url "$cand")" "$DL/$cand"; then picked=$cand; break; fi
+  echo "    取不到 $cand，换下一个候选" >&2
+done
+if [ -z "$picked" ]; then
+  printf '这些地址都取不到:%s\n' "$tried" >&2
+  die '确认仓库有该 tag 的 Release（TELEMT_TAG 默认 latest），或用 TELEMT_ASSET 指定资产名'
+fi
+ASSET=$picked
+echo "    本次使用的资产：$ASSET"
 fetch "$(url "$SUMS")" "$DL/$SUMS" \
   || die "下载校验清单失败：$(url "$SUMS")。宁可不装，也不跑一个没校验过的 28MB 脚本"
 

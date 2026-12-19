@@ -5,7 +5,7 @@ set -uo pipefail
 
 SRC=${1:-install-telemt.sh}
 BIN=${2:-telemt-3.5.17-x86_64-linux-musl-static}
-OUT=${3:-install-telemt-bundled.sh}
+OUT=${3:-mtp-proxy-install-bundled.sh}
 
 [ -f "$SRC" ] || { echo "找不到源脚本: $SRC" >&2; exit 1; }
 [ -f "$BIN" ] || { echo "找不到二进制: $BIN" >&2; exit 1; }

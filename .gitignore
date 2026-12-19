@@ -3,7 +3,8 @@ dist/
 artifacts/
 *.sha256
 telemt-*-x86_64-linux-musl-static
-install-telemt-bundled.sh
+mtp-proxy-install-bundled.sh
+mtp-proxy-*-x86_64-linux-musl-static
 
 # 真实部署配置里含 secret，永远不要提交
 telemt.toml

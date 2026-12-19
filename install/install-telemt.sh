@@ -147,7 +147,7 @@ yn() {  # yn <变量名> <提示> <yes|no>
 # ------------------------------------------------------- 定位/校验二进制 --
 extract_embedded() {  # 有内置负载就解出来，打印路径；没有则返回非 0
   # 负载每行都带 "# " 前缀：即便 bash 解析到这一段，每行都是注释，不会被当命令执行，
-  # 于是 install-telemt-bundled.sh 仍然能整文件通过 bash -n
+  # 于是 mtp-proxy-install-bundled.sh 仍然能整文件通过 bash -n
   grep -q '^# __TELEMT_PAYLOAD_BEGIN__$' "$0" 2>/dev/null || return 1
   local tmp
   tmp=$(mktemp /tmp/telemt-payload.XXXXXX) || return 1
@@ -170,8 +170,11 @@ locate_binary() {
     echo "使用脚本内置的二进制（自解压）"
     return 0
   fi
-  for p in "$(dirname "$0")/$SERVICE"-*-x86_64-linux-musl-static "$(dirname "$0")"/telemt-*-x86_64-linux-musl-static; do
-    [ -f "$p" ] && { BIN_SRC="$p"; return 0; }
+  # 三种命名都要能找到：与实例同名的、上游风格的、发布资产名（mtp-proxy- 前缀）
+  for p in "$(dirname "$0")/$SERVICE"-*-x86_64-linux-musl-static \
+           "$(dirname "$0")"/telemt-*-x86_64-linux-musl-static \
+           "$(dirname "$0")"/mtp-proxy-*-x86_64-linux-musl-static; do
+    [ -f "$p" ] && { BIN_SRC="$p"; echo "使用同目录的二进制：$p"; return 0; }
   done
   die "找不到静态二进制。用 --binary <路径> 指定，或把它和脚本放同一目录"
 }

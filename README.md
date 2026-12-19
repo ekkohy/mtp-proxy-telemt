@@ -39,7 +39,7 @@ MTProxy 生态里绝大多数现成方案默认带 fake TLS：代理端口对外
 目标机是 x86_64 Linux（任何发行版，不需要 glibc/musl 运行库、不需要 zlib）。
 
 ```bash
-curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh | sudo bash
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh | sudo bash
 ```
 
 一条命令，不需要 cd、不需要预先下载、不需要手工校验：引导器负责取回单文件安装器（约 28MB，内含静态编译好的 telemt）、用同一个 Release 的 `SHA256SUMS.txt` 校验，再交给它。然后一路回车即可 —— 中括号里是默认值，直接回车就用默认值，结束后打印出可以直接用的 `tg://proxy?...` 链接。
@@ -48,31 +48,31 @@ curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/i
 
 ```bash
 # 非交互 + 自定义端口 + 限制（适合批量、CI、Ansible）
-curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh \
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh \
   | sudo bash -s -- --yes --port 20123 --mode secure --public-host proxy.example.com \
                     --quota-gb 200 --max-ips 5 --down-mbps 30
 
 # 端口换成 443 也行：安装器会自动给 systemd 单元加 CAP_NET_BIND_SERVICE，
 # 服务仍以非 root 身份运行，不需要以 root 启动
-curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh \
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh \
   | sudo bash -s -- --yes --port 443
 ```
 
 想先看看参数再说（不下载任何东西就打印说明）：
 
 ```bash
-curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh | sudo bash -s -- --help
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh | sudo bash -s -- --help
 ```
 
 想分两步、先落地再核对（下载与执行之间隔一会儿时建议这样）：
 
 ```bash
-wget https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install-telemt-bundled.sh
-sha256sum install-telemt-bundled.sh          # 与下面「发布物校验值」对照
-sudo bash install-telemt-bundled.sh
+wget https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install-bundled.sh
+sha256sum mtp-proxy-install-bundled.sh          # 与下面「发布物校验值」对照
+sudo bash mtp-proxy-install-bundled.sh
 ```
 
-不想用打包版（从 [Releases](../../releases) 拿裸二进制，或自己编译）：
+不想用打包版（从 [Releases](../../releases) 拿裸二进制 `mtp-proxy-telemt-3.5.17-x86_64-linux-musl-static`，或自己编译）：
 
 ```bash
 # install-telemt.sh 优先用 --binary 指定的，其次用内置负载，最后在同目录找
@@ -107,7 +107,7 @@ sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-s
 | `--dry-run` | — | 走到"将写入的配置"摘要就停，不落盘、不装 unit |
 | `--yes` | — | 非交互。标准输入不是终端时会自动切到这个模式，避免 SSH 管道执行卡死 |
 
-### 一行安装（`install.sh`）为什么还要多一层
+### 一行安装（`mtp-proxy-install.sh`）为什么还要多一层
 
 `curl ... | sudo bash` 直接管道执行时，脚本自身不作为文件存在，那 28MB 负载就**没有任何东西可以校验**。多出来的这一层只做三件事：下到临时目录 → 用同一 Release 的 `SHA256SUMS.txt` 比对 SHA256 → 把标准输入接回 `/dev/tty`（否则引导式提问会读到 EOF 卡住）后交给安装器，退出码原样传回，临时目录无论成功失败都清掉。
 
@@ -119,9 +119,11 @@ sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-s
 
 ## 单文件安装器是怎么造出来的
 
+> 下面的命令里 `telemt-3.5.17-x86_64-linux-musl-static` 是**本地构建产物名**（`build/build-telemt.sh` 按 `telemt-<版本>-x86_64-linux-musl-static` 命名），上传到 Release 时才换成带前缀的资产名 —— 内容一字不改，只是文件名不同。
+
 ```bash
 bash install/pack-install.sh install/install-telemt.sh \
-     telemt-3.5.17-x86_64-linux-musl-static install-telemt-bundled.sh
+     telemt-3.5.17-x86_64-linux-musl-static mtp-proxy-install-bundled.sh
 ```
 
 原理：把二进制 `base64 -w 76` 后追加到脚本末尾，每行加 `# ` 前缀（纯注释，所以 `bash -n` 整文件仍可校验），正文在负载前显式 `exit 0`（正常执行永不到达负载）。打包器自检三条：产物过 `bash -n`；解出的负载 SHA256 必须等于原二进制；正文用 `cmp -n` 按字节确认与源脚本一致。任何一条不过就删掉产物不交给你。
@@ -302,15 +304,15 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ## 发布物校验值
 
-对应 Release `v1.0.1`（`latest`）。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。
+对应 Release `v1.0.2`（`latest`）。**从这一版起三个下载文件统一加 `mtp-proxy-` 前缀**；v1.0.0/v1.0.1 里的文件仍是改名前的旧名，那些下载链接继续有效，哈希按旧名那份算。Release 里同时提供 `SHA256SUMS.txt`（就是这三行），用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。
 
-注意 `install.sh` 在清单里只是为了方便你把三个文件一次核对完，**它不能自证**：清单和它来自同一个地方，那一层的信任起点仍然是 TLS 与仓库权限。真要更强保证，就分两步 —— 先只下载 `install-telemt-bundled.sh`，把它 SHA256 的前几位与 Release 页面上人工显示的值对一眼。
+注意 `mtp-proxy-install.sh` 在清单里只是为了方便你把三个文件一次核对完，**它不能自证**：清单和它来自同一个地方，那一层的信任起点仍然是 TLS 与仓库权限。真要更强保证，就分两步 —— 先只下载 `mtp-proxy-install-bundled.sh`，把它 SHA256 的前几位与 Release 页面上人工显示的值对一眼。
 
 | 资产 | SHA256 | 字节 |
 |---|---|---|
-| `install.sh`（一行安装引导器） | `6e73e478c917f47c2bae6a4317ec8652823ab10ed5795424760ed0d47f352480` | 5,536 |
-| `install-telemt-bundled.sh`（单文件安装器） | `2d54a9e65b7d2ead408bd301ae4573d5b8e8a54d6e85843794e146df5e5f3489` | 29,123,781 |
-| `telemt-3.5.17-x86_64-linux-musl-static`（裸二进制） | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` | 20,994,128 |
+| `mtp-proxy-install.sh`（一行安装引导器） | `ab4144bd25f8926e6d55a024b8c55d2789b2098836f40d0a897e3e1f2b696aaa` | 6,419 |
+| `mtp-proxy-install-bundled.sh`（单文件安装器） | `0f78a41988fab71ee7cea71ea8d02eda18da46683bb9477aec2d9d2d07f10aea` | 29,124,018 |
+| `mtp-proxy-telemt-3.5.17-x86_64-linux-musl-static`（裸二进制） | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` | 20,994,128 |
 
 校验值随每次发布重算。若你手上的文件哈希与这张表不符，先确认自己下载的是哪个 Release：`latest` 会指向最新版，而旧版本的文件仍可通过 `releases/download/v1.0.0/...` 取到，两者哈希不同。
 
@@ -355,7 +357,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 - 配额累计是否真的在执行 —— `/v1/users` 只暴露配额上限，读不到已用量
 - `classic` 单独模式、真实公网 IP 下的长期表现、高并发下的性能边界
 - 一行安装引导器在**只有 wget 没有 curl** 的机器上（代码有 wget 分支，但没在摘掉 curl 的环境里验证过）
-- 引导器对 Release 里 `install.sh` 自身的完整性保护：那一层是 `curl | bash` 的信任起点，只能靠 TLS 与仓库权限，脚本无法自证
+- 引导器对 Release 里 `mtp-proxy-install.sh` 自身的完整性保护：那一层是 `curl | bash` 的信任起点，只能靠 TLS 与仓库权限，脚本无法自证
 
 详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) —— 那是一份完整的工作记录，包括走过的弯路和被推翻的结论。
 
@@ -363,7 +365,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ```
 build/build-telemt.sh        构建静态二进制（含静态性三重验证）
-install.sh                   一行安装引导器（下载 + SHA256 校验 + 交回终端）
+mtp-proxy-install.sh           一行安装引导器（下载 + SHA256 校验 + 交回终端）
 install/install-telemt.sh    引导式安装器（交互 / 非交互）
 install/pack-install.sh      把二进制塞进安装器，产出单文件版
 install/deploy-telemt.sh     对已有实例做重部署的窄路径

@@ -504,3 +504,32 @@ curl -sL https://github.com/OWNER/REPO/releases/download/<tag>/SHA256SUMS.txt | 
 - `--port 443`：单元按需写入 `CAP_NET_BIND_SERVICE` + `AmbientCapabilities=`，服务仍以非 root 运行并能监听 443；对照高位端口的单元**不含**这两行，说明是条件加的，不是一律赋权
 - `--api-port 0`：控制 API 不再监听，配置里也不残留旧的 `127.0.0.1:<port>`
 - 每个端口的 TLS 反验都要做（发 `Q` 应 `unexpected eof while reading`），换端口不等于换协议
+
+## 发布文件名加前缀这一轮（v1.0.2）
+
+三个下载文件原本一半带项目名一半不带：`install.sh`、`install-telemt-bundled.sh`、
+`telemt-3.5.17-x86_64-linux-musl-static`。第二个还容易误读成"telemt 官方的 bundled 包"。
+统一成 `mtp-proxy-install.sh` / `mtp-proxy-install-bundled.sh` /
+`mtp-proxy-telemt-3.5.17-x86_64-linux-musl-static`，一眼能看出是谁的东西；
+裸二进制名字里的 `3.5.17-x86_64-linux-musl-static` 是有信息量的（上游版本 + 目标三元组），保留。
+
+`SHA256SUMS.txt` 不改：它是 `sha256sum -c SHA256SUMS.txt` 的惯用名，加了前缀反而不好找。
+
+### 改名是单向门，得写清楚
+
+- 旧 Release（v1.0.0/v1.0.1）的文件**不动**，旧链接继续有效，按那一份的哈希验。
+- 新引导器加了候选列表：先试新名，取不到再试旧名。所以"拿新引导器钉旧 tag"仍然可用
+  （内网镜像、离线场景就靠这个）。两个都取不到时把试过的地址全打出来。
+- 反方向修不了：旧引导器只认旧名，而它默认查 `latest`，`latest` 换名之后就取不到了。
+  它会明确报错而不是装错东西，但这条路确实断了。这是改名本身的代价，不是 bug。
+
+### 顺带
+
+- 仓库根的引导器源文件跟着改名，否则"仓库里叫 install.sh、下载下来叫 mtp-proxy-install.sh"
+  这种错位要在 README 里反复解释，不如一开始就一致。
+- 安装器"在同目录找二进制"多认一种 `mtp-proxy-*-x86_64-linux-musl-static`。原来两个 glob
+  （`$SERVICE-*`、`telemt-*`）都锚在行首，带前缀的名字一个都不匹配 —— 这种"只是多了个前缀"
+  的改动最容易漏掉按前缀匹配的地方。命中时现在会打印用的是哪个文件。
+- README 的校验值表由脚本从实际文件算哈希填进去，不手填。这次靠断言挡住了一次漏改：
+  我按"5 处旧名"写死预期，实际 6 处（第 6 处在"分两步下载"那句里），断言直接失败退出，
+  README 没被写成半截。
