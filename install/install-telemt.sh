@@ -293,24 +293,78 @@ restore_bak() {  # 把配置还原成备份的内容，并用它重启一次（�
   echo "已还原成改动前的配置并重启"
 }
 
+cmd_have() { command -v "$1" >/dev/null 2>&1; }
+
+port_listening() {  # port_listening <端口> [探测地址]
+  #   0 = 在听   1 = 确定没在听   3 = 说不准（没有 ss/netstat，TCP 也没连上）
+  # 为什么要分 1 和 3：Alpine 之类的精简系统默认不带 iproute2，而 telemt 启动时会先自行
+  # 探测各 DC 的连通性，过一会儿才 bind 端口是可能的。要是把「查不到」当成「没在听」，
+  # 一次正常安装就会被误判成启动超时并回滚。说不准时调用方要么继续等，要么改看服务状态。
+  local p=$1 addr=${2:-127.0.0.1}
+  if cmd_have ss; then
+    if ss -Htln "( sport = :$p )" 2>/dev/null | grep -q ":$p "; then return 0; fi
+    return 1
+  fi
+  if cmd_have netstat; then
+    if netstat -tln 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then return 0; fi
+    return 1
+  fi
+  # 只剩「真连一次」这一招：连上一定是在听；连不上却什么都说明不了 ——
+  # 可能真没监听，也可能它只 bind 了指定网卡地址，127.0.0.1 连不着
+  if timeout 3 bash -c "exec 3<>/dev/tcp/$addr/$p" 2>/dev/null; then return 0; fi
+  return 3
+}
+
+port_owner_is_self() {  # 这个端口是不是本次这个实例自己在听（重新配置时要放行）
+  local p=$1 pid
+  pid=$(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)
+  [ -n "$pid" ] && [ "$pid" != "0" ] || return 1
+  if cmd_have ss; then
+    ss -Htlnp "( sport = :$p )" 2>/dev/null | grep -q "pid=$pid," && return 0
+    return 1
+  fi
+  # 没有 ss 就认不出属主。但这个端口是本实例配置里的端口，而本实例正好 active，
+  # 当作自己人放行的后果只是「先 stop 再 start」，比误拒整个安装划算
+  systemctl is-active --quiet "$SERVICE" && return 0
+  return 1
+}
+
+up_evidence() {  # 端口测不出来时的兜底依据：服务（或进程）到底在不在
+  if [ "$USE_SYSTEMD" = "yes" ]; then
+    systemctl is-active --quiet "$SERVICE" && echo yes || echo no
+  else
+    pgrep -f "$BIN run $CONF" >/dev/null 2>&1 && echo yes || echo no
+  fi
+}
+
 restart_verified() {  # restart_verified <要监听端口> <备份路径> —— 起不来就还原并退出
-  local want=$1 bak=$2 up=no i nr
+  local want=$1 bak=$2 i nr up=no blind=no st=1
   systemctl stop "$SERVICE" 2>/dev/null || true
   sleep 1
   systemctl restart "$SERVICE" || { restore_bak "$bak"; die "systemctl restart $SERVICE 失败"; }
   for i in $(seq 1 90); do
-    ss -Htln "( sport = :$want )" 2>/dev/null | grep -q ":$want " && { up=yes; break; }
+    st=0; port_listening "$want"; st=$?
+    [ "$st" = 0 ] && { up=yes; break; }
     sleep 1
   done
   if [ "$up" != yes ]; then
-    journalctl --no-pager -u "$SERVICE" --lines=25 >&2 || true
-    restore_bak "$bak"
-    die "$want 端口 90 秒内没起来：改动已撤销，服务回到改动前的状态"
+    # 「说不准」且服务确实是活的 → 不能判死；确定没在听、或服务也没起来 → 照旧回滚
+    if [ "$st" = 3 ] && [ "$(up_evidence)" = yes ]; then
+      blind=yes
+    else
+      journalctl --no-pager -u "$SERVICE" --lines=25 >&2 || true
+      restore_bak "$bak"
+      die "$want 端口 90 秒内没起来：改动已撤销，服务回到改动前的状态"
+    fi
   fi
   sleep 2
   nr=$(systemctl show "$SERVICE" -p NRestarts --value)
   [ "$nr" = 0 ] || warn "NRestarts=$nr：服务在反复重启，看一眼 journalctl -u $SERVICE"
-  echo "监听正常（端口 $want）"
+  if [ "$blind" = yes ]; then
+    warn "本机没有 ss/netstat，端口监听无法确认；服务状态是 active，若其实没起来用 journalctl -u $SERVICE 查"
+  else
+    echo "监听正常（端口 $want）"
+  fi
 }
 
 backup_conf() {  # 打印备份路径
@@ -368,7 +422,7 @@ show_info() {  # 三行接入信息：链接地址 / 端口 / secret
 
 do_change_port() {
   require_installed
-  local cur api_listen api_port bak
+  local cur api_listen api_port bak st
   cur=$(conf_get "$CONF" server port || true)
   [ -n "$cur" ] || die "读不出 $CONF 里的端口（[server] 表被手工改过？）"
   [ -n "$NEW_PORT" ] || ask NEW_PORT '新端口' "$cur" '^[0-9]{2,5}$'
@@ -381,9 +435,12 @@ do_change_port() {
   api_listen=$(conf_get "$CONF" server.api listen || true)
   api_port=${api_listen##*:}
   [ "$api_port" = "$NEW_PORT" ] && die "新端口 $NEW_PORT 与控制 API 撞了（API 在 $api_listen），换一个端口或先挪开 API"
-  if ss -Htln "( sport = :$NEW_PORT )" 2>/dev/null | grep -q ":$NEW_PORT "; then
-    ss -Htlnp "( sport = :$NEW_PORT )" 2>/dev/null | head -2 >&2
+  st=0; port_listening "$NEW_PORT"; st=$?
+  if [ "$st" = 0 ]; then
+    if cmd_have ss; then ss -Htlnp "( sport = :$NEW_PORT )" 2>/dev/null | head -2 >&2; fi
     die "端口 $NEW_PORT 已被别的进程占用：换一个，别抢"
+  elif [ "$st" = 3 ]; then
+    warn "本机没有 ss/netstat，改端口前没法预检占用；真被占用的话起不来会自动回滚"
   fi
   log "改端口 $cur -> $NEW_PORT（只动 [server] 里那一行，secret 与限速/配额原样保留）"
   bak=$(backup_conf)
@@ -445,6 +502,23 @@ do_rotate_secret() {
   warn '旧链接已作废，客户端要重新导入下面这条'
   log '接入信息'
   show_info
+}
+
+prune_empty_of() {  # 卸完把只剩空壳的目录收掉：只在前缀范围内往上走，非空即停
+  # 为什么要有这一步：--prefix /opt/x 装完再卸，会留下 /opt/x/etc/x、/opt/x/var/lib/x 这些
+  # 空目录，看着就像"没卸干净"。只在非 / 前缀下调用 —— 系统前缀里的 /etc、/usr/local/bin
+  # 不是我们该删的东西，就算空了也不该碰。
+  local prefix=$1; shift
+  local d
+  for d in "$@"; do
+    d=$(dirname "$d")
+    case "$d" in "$prefix"|"$prefix"/*) : ;; *) continue ;; esac
+    while [ -d "$d" ]; do
+      rmdir "$d" 2>/dev/null || break
+      d=$(dirname "$d")
+      case "$d" in "$prefix"|"$prefix"/*) : ;; *) break ;; esac
+    done
+  done
 }
 
 do_uninstall() {
@@ -514,6 +588,11 @@ do_uninstall() {
     fi
   else
     echo "  按 --keep-data 保留了配置与数据：$CONF_DIR、$DATA_DIR"
+  fi
+
+  # 空壳目录收尾（只在隔离前缀下做，见函数注释）
+  if [ "$KEEP_DATA" != yes ] && [ "$PREFIX" != / ]; then
+    prune_empty_of "$PREFIX" "$CONF_DIR" "$DATA_DIR" "$BIN" "$BIN_DIR" "$SHARE_DIR"
   fi
 
   log '卸载完成'
@@ -613,13 +692,23 @@ case "$cmd" in
     fi
     port=$(printf '%s\n' "$info" | sed -n 's/^  端口[[:space:]]*//p' | head -1 | tr -d ' ')
     if [ -n "$port" ]; then
-      printf '  端口       %s  监听: %s\n' "$port" \
-        "$(ss -Htln "( sport = :$port )" 2>/dev/null | grep -q ":$port " && echo 是 || echo 否)"
+      # 与安装器同款三档探测：ss → netstat → 真连一次 TCP。Alpine 等精简系统默认没有
+      # iproute2，这时要说「未知」，不能把检测不了显示成「没在听」
+      if command -v ss >/dev/null 2>&1; then
+        if ss -Htln "( sport = :$port )" 2>/dev/null | grep -q ":$port "; then lst=是; else lst=否; fi
+      elif command -v netstat >/dev/null 2>&1; then
+        if netstat -tln 2>/dev/null | grep -qE "[:.]$port[[:space:]]"; then lst=是; else lst=否; fi
+      elif timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+        lst=是
+      else
+        lst='未知（本机没有 ss/netstat）'
+      fi
+      printf '  端口       %s  监听: %s\n' "$port" "$lst"
     fi
     if [ -n "${api:-}" ] && [ -f "$api" ]; then
       a=$(awk '/^[[:space:]]*\[server\.api\]/{f=1;next} /^[[:space:]]*\[/{f=0} f && /^[[:space:]]*listen/{print}' "$api" \
            | tr -d ' "' | sed 's/^listen=//' | cut -d: -f2)
-      [ -n "$a" ] && printf '  健康检查   %s\n' "$(curl -s --max-time 5 "http://127.0.0.1:$a/v1/health" || echo '取不到（API 可能没开）')"
+      [ -n "$a" ] && printf '  健康检查   %s\n' "$(curl -s --max-time 5 "http://127.0.0.1:$a/v1/health" || echo '取不到（没有 curl，或 API 没开）')"
     fi
     printf '\n'
     printf '%s\n' "$info"
@@ -791,22 +880,19 @@ if [ "$USE_SYSTEMD" = "yes" ]; then yn USE_SYSTEMD '安装 systemd 服务并开�
 # 不要等启动失败才发现端口被占。但要区分"别人占着"和"我们自己占着"：
 # 重复运行本脚本给同一实例改配置时，端口正是自家服务在听，此时应当放行
 log '端口占用检查'
-if ss -Htln "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT "; then
+PORT_ST=0; port_listening "$PORT"; PORT_ST=$?
+if [ "$PORT_ST" = 0 ]; then
   OWN=no
-  if [ "$USE_SYSTEMD" = "yes" ] && systemctl is-active --quiet "$SERVICE"; then
-    MYPID=$(systemctl show "$SERVICE" -p MainPID --value)
-    if [ -n "$MYPID" ] && [ "$MYPID" != "0" ] \
-       && ss -Htlnp "( sport = :$PORT )" 2>/dev/null | grep -q "pid=$MYPID,"; then
-      OWN=yes
-    fi
-  fi
+  if [ "$USE_SYSTEMD" = "yes" ] && port_owner_is_self "$PORT"; then OWN=yes; fi
   if [ "$OWN" = "yes" ]; then
-    echo "$PORT 由本服务（pid $MYPID）自己在听 → 视为重新配置，稍后会先 stop 再 start"
+    echo "$PORT 由本服务（pid $(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)）自己在听 → 视为重新配置，稍后会先 stop 再 start"
     STOP_FIRST=yes
   else
-    ss -Htlnp "( sport = :$PORT )" 2>/dev/null | head -2
+    if cmd_have ss; then ss -Htlnp "( sport = :$PORT )" 2>/dev/null | head -2; fi
     die "端口 $PORT 已被其它进程占用，换一个（--port 9443）或先停掉占用者"
   fi
+elif [ "$PORT_ST" = 3 ]; then
+  warn "本机没有 ss/netstat，跳过端口占用预检；真被占用的话启动阶段会报出来"
 else
   echo "$PORT 空闲"
 fi
@@ -1077,18 +1163,30 @@ else
   setsid nohup su -s /bin/bash "$RUN_USER" -c "$BIN run $CONF" >/var/log/$SERVICE.out 2>&1 &
 fi
 UP=no
+ST=1
 # 90 秒：telemt 启动会先自行探测各 DC 的连通性，机房出网抖动时这一段可能就要几十秒，
 # 预算给小了会把正常的慢启动误判成失败并回滚
 for i in $(seq 1 90); do
-  ss -Htln "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT " && { UP=yes; break; }
+  ST=0; port_listening "$PORT"; ST=$?
+  [ "$ST" = 0 ] && { UP=yes; break; }
   sleep 1
 done
-if [ "$UP" != "yes" ]; then
-  if [ "$USE_SYSTEMD" = "yes" ]; then journalctl --no-pager -u "$SERVICE" --lines=30 >&2; else tail -30 /var/log/$SERVICE.out >&2; fi
-  rollback
-  exit 1
+if [ "$UP" != yes ]; then
+  # 「说不准」（没有 ss/netstat，TCP 也没连上）而且服务确实是起来的 → 只是没法证明，
+  # 不能因此把装好的东西回滚掉；确定没在听、或服务也没起来 → 回滚
+  if [ "$ST" = 3 ] && [ "$(up_evidence)" = yes ]; then
+    UP=blind
+  else
+    if [ "$USE_SYSTEMD" = "yes" ]; then journalctl --no-pager -u "$SERVICE" --lines=30 >&2; else tail -30 /var/log/$SERVICE.out >&2; fi
+    rollback
+    exit 1
+  fi
 fi
-echo "监听正常（等 ${i}s）"
+if [ "$UP" = blind ]; then
+  warn "本机没有 ss/netstat，端口监听无法确认；服务当前是起来的，怀疑没起来用 journalctl -u $SERVICE 或装上 iproute2 再看一眼"
+else
+  echo "监听正常（等 ${i}s）"
+fi
 
 # ---------------------------------------------------------------- 验证 --
 log '验证'
