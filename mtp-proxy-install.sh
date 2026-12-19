@@ -61,8 +61,14 @@ for _a in "$@"; do
   esac
 done
 
-note() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
-die()  { printf '\033[31m错误：%s\033[0m\n' "$*" >&2; exit 1; }
+# 颜色同样只在终端里给（引导器被管道执行时 stdout 是管道，日志里不该有转义码）。
+# 进度条走的是 stderr：curl|bash 时 stderr 仍是终端，所以下载 28MB 期间看得见动静 ——
+# 以前用 curl -s 全程静默，网络慢的机器上像卡死了一样。
+if [ -t 1 ]; then C_G=$'\033[1;36m'; C_R=$'\033[1;31m'; C_D=$'\033[0;90m'; C_0=$'\033[0m'
+else C_G=; C_R=; C_D=; C_0=; fi
+note() { printf '\n%s==> %s%s\n' "$C_G" "$*" "$C_0"; }
+tip()  { printf '  %s%s%s %s\n' "$C_D" '*' "$C_0" "$*"; }
+die()  { printf '%s错误：%s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die '需要 root。这样用：curl -fsSL <地址> | sudo bash'
 [ -f "$0" ] || note '以管道方式运行（脚本自身不作为文件存在），参数请写在 bash -s -- 之后'
@@ -72,10 +78,25 @@ case $(uname -m) in
   *) die "$(uname -m) 上没有对应的发布产物；发布的二进制只针对 x86_64，其他架构请按 docs/BUILD-NOTES.md 自行编译" ;;
 esac
 
-fetch() { # fetch <url> <落盘路径>
+fetch() { # fetch <url> <落盘路径> [quiet]
+  # 第二/三个参数决定进度可见性：28MB 那个资产在终端下给出进度条，校验清单太小、
+  # 以及 stderr 不是终端（CI、留档）时保持安静。
+  # 判据用 -t 2 而不是 -t 1：`curl … | sudo bash` 时 stdout 是管道、stderr 仍是终端，
+  # 用 -t 1 会把进度条也一起关掉，等于白改。
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 -o "$2" "$1"
+    if [ -z "${3:-}" ] && [ -t 2 ]; then
+      curl -fSL --progress-bar --retry 3 --retry-delay 2 --connect-timeout 15 -o "$2" "$1"
+    else
+      curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 -o "$2" "$1"
+    fi
   elif command -v wget >/dev/null 2>&1; then
+    # wget 的 --show-progress 要 1.16+，老版本传这个参数会直接用法错误 —— 先探一次
+    if [ -z "${3:-}" ] && [ -t 2 ]; then
+      _wp=$(wget --help 2>&1 | grep -c -- '--show-progress' || true)
+      if [ "${_wp:-0}" != 0 ]; then
+        wget -q --show-progress -O "$2" "$1"; return
+      fi
+    fi
     wget -q -O "$2" "$1"
   else
     die '这台机器上既没有 curl 也没有 wget，无法自动下载'
@@ -122,8 +143,8 @@ if [ -z "$picked" ]; then
   die '确认仓库有该 tag 的 Release（TELEMT_TAG 默认 latest），或用 TELEMT_ASSET 指定资产名'
 fi
 ASSET=$picked
-echo "    本次使用的资产：$ASSET"
-fetch "$(url "$SUMS")" "$DL/$SUMS" \
+tip "本次使用的资产：$ASSET（$(stat -c%s "$DL/$ASSET") 字节）"
+fetch "$(url "$SUMS")" "$DL/$SUMS" quiet \
   || die "下载校验清单失败：$(url "$SUMS")。宁可不装，也不跑一个没校验过的 28MB 脚本"
 
 want=$(awk -v f="$ASSET" '$2 == f || $2 == "./" f { print $1; exit }' "$DL/$SUMS")
@@ -134,7 +155,7 @@ if [ "$want" != "$have" ]; then
   die '多半是下载不完整（28MB 中断）或 Release 里的资产与清单对不上。重跑一次；反复如此就到 Release 页面人工对照'
 fi
 note "SHA256 校验通过：$have"
-echo "    文件大小 $(stat -c%s "$DL/$ASSET") 字节，暂存于 $DL"
+tip "文件大小 $(stat -c%s "$DL/$ASSET") 字节，暂存于 $DL"
 
 note '交给安装器（下面就是安装器自己的输出与提问）'
 # 关键一步：curl|bash 时标准输入是管道，安装器提问会直接读到 EOF。只要终端还在，
@@ -145,7 +166,7 @@ rc=0
 if [ -e /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
   bash "$DL/$ASSET" "$@" </dev/tty || rc=$?
 else
-  echo '    检测不到终端（无 /dev/tty），改用 --yes：全部取默认值 + 你显式给出的参数'
+  tip '检测不到终端（无 /dev/tty），改用 --yes：全部取默认值 + 你显式给出的参数'
   bash "$DL/$ASSET" --yes "$@" || rc=$?
 fi
 cleanup

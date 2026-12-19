@@ -48,6 +48,13 @@ USERNAME=me
 SECRET=auto
 NEW_SECRET=no
 PUBLIC_HOST=auto
+# 这几个 _GIVEN 标记是给「重新配置时沿用现有配置」用的：显式给了参数就以命令行为准，
+# 没给的项才从旧配置里取值当默认（见下面 INHERITED 那段）
+PORT_GIVEN=no; LISTEN_IP_GIVEN=no; MODE_GIVEN=no; USERNAME_GIVEN=no
+PUBLIC_HOST_GIVEN=no; API_PORT_GIVEN=no
+MAX_CONNS_GIVEN=no; MAX_IPS_GIVEN=no; QUOTA_GB_GIVEN=no
+QUOTA_PERIOD_GIVEN=no; UP_MBPS_GIVEN=no; DOWN_MBPS_GIVEN=no
+LIMITS_FROM_CONF=no   # 重新配置时限制这一段是不是从旧配置里读来的（读来了才在没开时也问一句）
 WITH_LIMITS=yes
 MAX_CONNS=8
 MAX_IPS=3
@@ -72,33 +79,82 @@ HELPER_MARK='# mtp-proxy 快捷命令（由 install-telemt.sh 生成，别手改
 # 限制段的幂等标记：与 ops/apply-limits.sh 的 MARK 必须逐字一致（见写配置处的注释）
 LIMIT_MARK='# ==== 使用限制（apply-limits） ===='
 
-C_G='\033[1;36m'; C_R='\033[1;31m'; C_Y='\033[1;33m'; C_0='\033[0m'
-log()  { printf "\n${C_G}==> %s${C_0}\n" "$*"; }
-warn() { printf "${C_Y}警告: %s${C_0}\n" "$*" >&2; }
-die()  { printf "${C_R}错误: %s${C_0}\n" "$*" >&2; exit 1; }
+# 颜色只在 stdout 真接的是终端时才给。以前是无条件上色，于是
+#   curl -fsSL ... | sudo bash -s -- --yes > install.log
+# 这种把输出留档的用法，日志里就留下一片 ^[[1;36m 转义码，人和 grep 一起难受。
+# 注意判据是 -t 1（标准输出）：管道执行时 stdout 是管道、stderr 仍是终端，
+# 警告照旧上色到 stderr，正文保持纯文本，留档的那份就是干净的。
+if [ -t 1 ]; then
+  C_G=$'\033[1;36m'; C_R=$'\033[1;31m'; C_Y=$'\033[1;33m'; C_D=$'\033[0;90m'; C_B=$'\033[1m'; C_0=$'\033[0m'
+else
+  C_G=; C_R=; C_Y=; C_D=; C_B=; C_0=
+fi
+# 状态符号。救援环境（LANG=C、串口控制台）下 ✓ 会显示成 âœ“ 这种乱码，所以先问当前
+# locale 的字符集，不是 UTF-8 就退化成 ASCII 标记 —— 宁可朴素也别乱码。
+# 注意不能写成 `LC_ALL=C locale charmap`：那样永远返回 ANSI_X3.4-1968，等于永远走 ASCII 分支
+# （第一版就是这么错的，演示时才看到满屏 [ok]）。locale 命令拿不到时退回看环境变量。
+CHARMAP=$(locale charmap 2>/dev/null || true)
+[ -n "$CHARMAP" ] || CHARMAP=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
+case ${CHARMAP^^} in
+  *UTF-8*|*UTF8*) S_OK='✓ '; S_NO='✗ '; S_WARN='!'; S_DOT='·'; S_RULE='─' ;;
+  *) S_OK='[ok] '; S_NO='[!!] '; S_WARN='[!]'; S_DOT='-'; S_RULE='-' ;;
+esac
+# 分隔线：不用 tr 把空格换成 ─（GNU tr 不认多字节字符，会吐乱码），直接串出来
+RULE=''; R2=''; R3=''
+_i=0; while [ "$_i" -lt 40 ]; do RULE="$RULE$S_RULE"; _i=$((_i+1)); done
+_i=0; while [ "$_i" -lt 26 ]; do R3="$R3$S_RULE";  _i=$((_i+1)); done
+_i=0; while [ "$_i" -lt 2 ];  do R2="$R2$S_RULE";  _i=$((_i+1)); done
+
+log()   { printf "\n%s==> %s%s\n" "$C_G" "$*" "$C_0"; }
+ok()    { printf '  %s%s%s%s\n' "$C_G" "$S_OK" "$C_0" "$*"; }
+bad()   { printf '  %s%s%s%s\n' "$C_R" "$S_NO" "$C_0" "$*" >&2; }
+note()  { printf '  %s%s%s %s\n' "$C_D" "$S_DOT" "$C_0" "$*"; }
+gsec()  { [ "$YES" = yes ] && return 0   # --yes / 非终端下不打分组线：日志里没必要多这些行
+          printf '\n  %s%s %s %s%s\n' "$C_D" "$R2" "$*" "$R3" "$C_0"; }
+warn()  { printf "  %s%s 警告: %s%s\n" "$C_Y" "$S_WARN" "$*" "$C_0" >&2; }
+die()   { printf "%s%s 错误: %s%s\n" "$C_R" "$S_NO" "$*" "$C_0" >&2; exit 1; }
 die_two_actions() { die "只能选一个动作（--uninstall / --change-port / --rotate-secret / --show-info 互斥）"; }
+
+# 控制 API 的 /v1/health 返回 200 多字符的 JSON，直接甩在屏幕上会把终端折行、把日志冲乱。
+# 这里折成一行：只留「结论 + 三个关键字段」。判据用 case + sed，不用 awk 区间表达式
+# （v1.0.8 的教训：Debian 12 自带的老 mawk 不认 {n} 还不报错）。解析不了就原样给（截断），
+# 绝不把「解析失败」显示成「健康检查正常」。
+health_summary() {  # health_summary <json> → 一行结论
+  local j=${1:-} okv st ro rv
+  [ -n "$j" ] || { printf '取不到（API 未启用、没装 curl，或服务没起来）'; return 0; }
+  case $j in *'"ok"'*) : ;; *) printf '返回看不懂: %s' "$(printf '%s' "$j" | cut -c1-90)"; return 0 ;; esac
+  okv=$(printf '%s' "$j" | sed -n 's/.*"ok":[[:space:]]*\([a-z]*\).*/\1/p')
+  st=$(printf '%s' "$j" | sed -n 's/.*"status":[[:space:]]*"\([a-z_]*\)".*/\1/p')
+  ro=$(printf '%s' "$j" | sed -n 's/.*"read_only":[[:space:]]*\([a-z]*\).*/\1/p')
+  rv=$(printf '%s' "$j" | sed -n 's/.*"revision":[[:space:]]*"\([0-9a-f]*\)".*/\1/p' | cut -c1-8)
+  printf 'ok:%s' "${okv:-?}"
+  [ -n "$st" ] && printf '（status %s' "$st" || printf '（'
+  [ -n "$ro" ] && printf '，read_only %s' "$ro"
+  [ -n "$rv" ] && printf '，构建 %s' "$rv"
+  printf '）'
+}
 
 # ---------------------------------------------------------------- 参数解析 --
 while [ $# -gt 0 ]; do
   case "$1" in
     --yes)         YES=yes ;;
     --binary)      BIN_SRC=${2:?--binary 需要路径}; shift ;;
-    --port)        PORT=${2:?}; shift ;;
-    --listen)      LISTEN_IP=${2:?}; shift ;;
-    --mode)        MODE=${2:?}; shift ;;
-    --user)        USERNAME=${2:?}; shift ;;
+    --port)        PORT=${2:?}; shift; PORT_GIVEN=yes ;;
+    --listen)      LISTEN_IP=${2:?}; shift; LISTEN_IP_GIVEN=yes ;;
+    --mode)        MODE=${2:?}; shift; MODE_GIVEN=yes ;;
+    --user)        USERNAME=${2:?}; shift; USERNAME_GIVEN=yes ;;
     --run-user)    RUN_USER=${2:?}; shift; RUN_USER_GIVEN=yes ;;
     --secret)      SECRET=${2:?}; shift ;;
     --new-secret)  NEW_SECRET=yes; SECRET=auto; shift ;;
-    --public-host) PUBLIC_HOST=${2:?}; shift ;;
-    --max-conns)   MAX_CONNS=${2:?}; shift ;;
-    --max-ips)     MAX_IPS=${2:?}; shift ;;
-    --quota-gb)    QUOTA_GB=${2:?}; shift ;;
-    --quota-period) QUOTA_PERIOD=${2:?}; shift ;;
-    --up-mbps)     UP_MBPS=${2:?}; shift ;;
-    --down-mbps)   DOWN_MBPS=${2:?}; shift ;;
+    --public-host) PUBLIC_HOST=${2:?}; shift; PUBLIC_HOST_GIVEN=yes ;;
+    --max-conns)   MAX_CONNS=${2:?}; shift; MAX_CONNS_GIVEN=yes ;;
+    --max-ips)     MAX_IPS=${2:?}; shift; MAX_IPS_GIVEN=yes ;;
+    --quota-gb)    QUOTA_GB=${2:?}; shift; QUOTA_GB_GIVEN=yes ;;
+    --quota-period) QUOTA_PERIOD=${2:?}; shift; QUOTA_PERIOD_GIVEN=yes ;;
+    --up-mbps)     UP_MBPS=${2:?}; shift; UP_MBPS_GIVEN=yes ;;
+    --down-mbps)   DOWN_MBPS=${2:?}; shift; DOWN_MBPS_GIVEN=yes ;;
     --no-limits)   WITH_LIMITS=no ;;
-    --api-port)    API_PORT=${2:?}; shift ;;
+    --api-port)    API_PORT=${2:?}; shift; API_PORT_GIVEN=yes ;;
     --no-api)      API=no ;;
     --no-systemd)  USE_SYSTEMD=no ;;
     --prefix)      PREFIX=${2:?}; shift ;;
@@ -165,40 +221,62 @@ if [ ! -t 0 ]; then
   YES=yes
 fi
 
-ask() {  # ask <变量名> <提示> <默认值> [正则]
-  local __v=$1 __q=$2 __d=$3 __re=${4:-} __in __eof
+# 提问的两个共同扩展（--yes / 非终端下都不会走到，那条路仍是「有值就用、没值取默认」）：
+#   输 ?  → 打印这一项的说明后重新问（不用再去翻 README）
+#   输 q  → 立刻放弃退出，此时一个字都还没写盘
+# 想真给某个变量填 q 这种字面值（比如用户名就叫 q），用命令行参数传：--user q
+ask() {  # ask <变量名> <提示> <默认值> [正则] [说明]
+  local __v=$1 __q=$2 __d=$3 __re=${4:-} __help=${5:-} __in __eof
   local __cur=${!1:-}
   if [ "$YES" = "yes" ] && [ -n "$__cur" ]; then return 0; fi
   while :; do
-    printf '%s' "$__q [${__d}]: "
+    printf '  %s' "$__q [${__d}]: "
     __in=''; __eof=no
     IFS= read -r __in || __eof=yes
+    case "$__in" in
+      '?'|'？')
+        if [ "$__eof" = yes ]; then die '标准输入已经结束，不能再看说明，请用命令行参数指定'; fi
+        if [ -n "$__help" ]; then printf '%s%s%s\n' "$C_D" "$__help" "$C_0"; else note '这一项没有额外说明'; fi
+        continue ;;
+      q|Q|quit|QUIT)
+        echo '已放弃，未改动系统'; exit 0 ;;
+    esac
     [ -z "$__in" ] && __in="$__d"
     if [ -n "$__re" ] && ! printf '%s' "$__in" | grep -Eq "$__re"; then
+      # 提示词末尾没有换行，报错前先补一个换行，否则「取值不合法」会挤在同一行里看不清
       # EOF 且默认值不合法时必须退出：否则 continue 会再次 read 到 EOF，无限循环卡死
       if [ "$__eof" = "yes" ]; then
+        echo >&2
         die "非交互模式下无法提问，且默认值 '$__in' 不合法。请用对应的命令行参数显式指定"
       fi
-      warn "取值不合法，重新输入"; continue
+      echo >&2; warn "取值不合法，重新输入"; continue
     fi
     printf -v "$__v" '%s' "$__in"
     return 0
   done
 }
-yn() {  # yn <变量名> <提示> <yes|no>
-  local __v=$1 __q=$2 __d=$3 __in __eof
+yn() {  # yn <变量名> <提示> <yes|no> [说明]
+  local __v=$1 __q=$2 __d=$3 __help=${4:-} __in __eof
   local __cur=${!1:-}
   if [ "$YES" = "yes" ] && [ -n "$__cur" ]; then return 0; fi
   while :; do
-    printf '%s' "$__q [${__d}]: "
+    printf '  %s' "$__q [${__d}]: "
     __in=''; __eof=no
     IFS= read -r __in || __eof=yes
+    case "$__in" in
+      '?'|'？')
+        if [ "$__eof" = yes ]; then die '标准输入已经结束，不能再看说明，请用命令行参数指定'; fi
+        if [ -n "$__help" ]; then printf '%s%s%s\n' "$C_D" "$__help" "$C_0"; else note '这一项没有额外说明'; fi
+        continue ;;
+      q|Q|quit|QUIT)
+        echo '已放弃，未改动系统'; exit 0 ;;
+    esac
     [ -z "$__in" ] && __in="$__d"
     case "$__in" in
       y|Y|yes|YES) __in=yes ;;
       n|N|no|NO)   __in=no ;;
-      *) if [ "$__eof" = "yes" ]; then die "非交互模式下无法提问，请用 --yes 或对应参数指定"; fi
-         warn "回答 yes 或 no"; continue ;;
+      *) if [ "$__eof" = "yes" ]; then echo >&2; die "非交互模式下无法提问，请用 --yes 或对应参数指定"; fi
+         echo >&2; warn "回答 yes 或 no"; continue ;;
     esac
     printf -v "$__v" '%s' "$__in"
     return 0
@@ -228,15 +306,22 @@ locate_binary() {
   local p
   if p=$(extract_embedded); then
     BIN_SRC="$p"; trap 'rm -f "$BIN_SRC"' EXIT
-    echo "使用脚本内置的二进制（自解压）"
+    ok "使用脚本内置的二进制（自解压）"
     return 0
   fi
   # 三种命名都要能找到：与实例同名的、上游风格的、发布资产名（mtp-proxy- 前缀）
   for p in "$(dirname "$0")/$SERVICE"-*-x86_64-linux-musl-static \
            "$(dirname "$0")"/telemt-*-x86_64-linux-musl-static \
            "$(dirname "$0")"/mtp-proxy-*-x86_64-linux-musl-static; do
-    [ -f "$p" ] && { BIN_SRC="$p"; echo "使用同目录的二进制：$p"; return 0; }
+    [ -f "$p" ] && { BIN_SRC="$p"; note "使用同目录的二进制：$p"; return 0; }
   done
+  # 本机留底那份安装器故意不含 28MB 负载（它只管改配置/卸载），所以这里要给出路，
+  # 不能让人以为脚本坏了
+  if ! grep -qx '^# __TELEMT_PAYLOAD_BEGIN__$' "$0" 2>/dev/null; then
+    die "这份脚本不含内置二进制（本机留底的那份就是这样的）。装或重装请用 README 里那一行安装命令；
+        它会把 secret 原样沿用，你已接入的客户端不会失效。改端口/查状态用 mtp 就够了。
+        确实要用这份脚本装：把静态二进制放同目录，或加 --binary <路径>。"
+  fi
   die "找不到静态二进制。用 --binary <路径> 指定，或把它和脚本放同一目录"
 }
 
@@ -251,9 +336,9 @@ check_binary() {
     if [ -n "$needed" ]; then
       die "这个产物有动态依赖，不是静态单文件，换掉它：$(head -3 <<<"$needed" | tr '\n' ' ')"
     fi
-    echo "静态性 OK：readelf -d 里没有 NEEDED"
+    ok '静态性 OK：readelf -d 里没有 NEEDED'
   else
-    echo "提示：本机没有 readelf，静态性只能靠 $BIN_SRC 的来源保证"
+    note "提示：本机没有 readelf，静态性只能靠 $BIN_SRC 的来源保证"
   fi
 }
 
@@ -358,7 +443,7 @@ restore_bak() {  # 把配置还原成备份的内容，并用它重启一次（�
   # "回滚成功"就变成"服务永久起不来"。权限必须按安装时的约定重建。
   chown "root:$RUN_USER" "$CONF" 2>/dev/null || true
   chmod 0640 "$CONF" 2>/dev/null || true
-  echo "  配置权限已按约定重建：$(stat -c'%a %U:%G' "$CONF" 2>/dev/null)"
+  note "配置权限已按约定重建：$(stat -c'%a %U:%G' "$CONF" 2>/dev/null)"
   systemctl restart "$SERVICE" >/dev/null 2>&1 || true
   echo "已还原成改动前的配置并重启"
 }
@@ -444,7 +529,7 @@ restart_verified() {  # restart_verified <要监听端口> <备份路径> ——
   if [ "$blind" = yes ]; then
     warn "本机没有 ss/netstat，端口监听无法确认；服务状态是 active，若其实没起来用 journalctl -u $SERVICE 查"
   else
-    echo "监听正常（端口 $want）"
+    ok "监听正常（端口 $want）"
   fi
 }
 
@@ -512,7 +597,7 @@ do_change_port() {
   printf '%s' "$NEW_PORT" | grep -Eq '^[0-9]{1,5}$' || die "端口要是数字: $NEW_PORT"
   [ "$NEW_PORT" -ge 1 ] && [ "$NEW_PORT" -le 65534 ] || die '端口范围 1-65534'
   if [ "$NEW_PORT" = "$cur" ]; then
-    echo "端口本来就是 $NEW_PORT，什么都没改"
+    note "端口本来就是 $NEW_PORT，什么都没改"
     show_info; exit 0
   fi
   api_listen=$(conf_get "$CONF" server.api listen || true)
@@ -531,10 +616,10 @@ do_change_port() {
   if [ -f "$UNIT" ] && grep -q '^CapabilityBoundingSet=' "$UNIT"; then
     if [ "$NEW_PORT" -lt 1024 ]; then
       sed -i -E 's|^CapabilityBoundingSet=.*|CapabilityBoundingSet=CAP_NET_BIND_SERVICE|; s|^AmbientCapabilities=.*|AmbientCapabilities=CAP_NET_BIND_SERVICE|' "$UNIT"
-      echo "  端口 $NEW_PORT 是低位端口，已给服务加 CAP_NET_BIND_SERVICE"
+      note "端口 $NEW_PORT 是低位端口，已给服务加 CAP_NET_BIND_SERVICE"
     else
       sed -i -E 's|^CapabilityBoundingSet=.*|CapabilityBoundingSet=|; s|^AmbientCapabilities=.*|AmbientCapabilities=|' "$UNIT"
-      echo "  端口 $NEW_PORT 是高位端口，已收回 CAP_NET_BIND_SERVICE"
+      note "端口 $NEW_PORT 是高位端口，已收回 CAP_NET_BIND_SERVICE"
     fi
     systemctl daemon-reload
   fi
@@ -551,8 +636,8 @@ do_change_port() {
   log '接入信息（客户端要更新的就是这一份）'
   show_info
   echo
-  echo "  云主机记得在安全组放行 $NEW_PORT/tcp，并关掉旧端口 $cur 的放行"
-  echo "  回滚：mtp port $cur"
+  note "云主机记得在安全组放行 $NEW_PORT/tcp，并关掉旧端口 $cur 的放行"
+  note "回滚：mtp port $cur"
 }
 
 do_rotate_secret() {
@@ -562,7 +647,8 @@ do_rotate_secret() {
   [ "$n" = 1 ] || die "配置里有 $n 条用户，不敢自动换：请手工编辑 $CONF 的 [access.users]"
   cur=$(conf_get "$CONF" server port || true)
   if [ "$YES" != yes ]; then
-    yn GO '换 secret 会让已接入的客户端全部失效（必须重新导入链接），继续？' no
+    yn GO '换 secret 会让已接入的客户端全部失效（必须重新导入链接），继续？' no \
+      '只是换端口、改限速的话别用这个动作：选菜单 3 或跑 mtp port，secret 保持不变，客户端不用动'
     [ "${GO:-no}" = yes ] || { echo '已取消，未改动任何东西'; exit 0; }
   fi
   new=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
@@ -613,11 +699,12 @@ prune_empty_of() {  # 卸完把只剩空壳的目录收掉：只在前缀范围�
 do_uninstall() {
   local u other keep_helper=no
   if [ ! -f "$CONF" ] && [ ! -f "$UNIT" ]; then
-    echo "没找到 $CONF 也没找到 $UNIT：这个实例大概已经卸载过了"
+    note "没找到 $CONF 也没找到 $UNIT：这个实例大概已经卸载过了"
     exit 0
   fi
   u=$(unit_run_user || true); [ -n "$u" ] || u=$RUN_USER
   log '将删除的东西'
+  [ "$YES" = yes ] || printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
   echo "  服务         $SERVICE（会先 stop + disable）"
   echo "  单元         $UNIT"
   if [ "$KEEP_DATA" = yes ]; then
@@ -631,8 +718,9 @@ do_uninstall() {
     echo "  服务账号     $u（别的服务在用它则保留）"
   fi
   echo "  快捷命令     $HELPER 与 $SHARE_DIR（没有其它实例时才删）"
+  [ "$YES" = yes ] || printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
   if [ "$YES" != yes ]; then
-    yn GO '确认卸载？' no
+    yn GO '确认卸载？' no 'no = 什么都不删，直接退出。yes = 按上面这份清单删；只拆服务、留着配置与数据用 --keep-data'
     [ "${GO:-no}" = yes ] || { echo '已取消，未改动任何东西'; exit 0; }
   elif [ "$PURGE" != yes ] && [ "$KEEP_DATA" != yes ]; then
     die '非交互卸载必须再带一个确认参数：--purge 连配置和数据一起删，--keep-data 只拆服务保留它们'
@@ -644,20 +732,20 @@ do_uninstall() {
   pkill -f "$BIN run $CONF" 2>/dev/null || true    # --no-systemd 装的进程没有单元，只能按命令行找
   rm -f "$UNIT"
   systemctl daemon-reload 2>/dev/null || true
-  echo "  已停用并删除单元"
+  ok '已停用并删除单元'
 
   if [ -f "$REGISTRY" ]; then
     grep -vx "$SERVICE" "$REGISTRY" > "$REGISTRY.tmp" 2>/dev/null || true
     if [ -s "$REGISTRY.tmp" ]; then
       mv -f "$REGISTRY.tmp" "$REGISTRY"; keep_helper=yes
-      echo "  还有别的实例注册着，保留 mtp 命令"
+      note '还有别的实例注册着，保留 mtp 命令'
     else
       rm -f "$REGISTRY" "$REGISTRY.tmp"
     fi
   fi
   if [ "$keep_helper" != yes ]; then
     if [ -f "$HELPER" ] && grep -qF "$HELPER_MARK" "$HELPER" 2>/dev/null; then
-      rm -f "$HELPER"; echo "  已删除 $HELPER"
+      rm -f "$HELPER"; ok "已删除 $HELPER"
     fi
     rm -rf "$SHARE_DIR"
   fi
@@ -665,18 +753,18 @@ do_uninstall() {
   if [ "$KEEP_DATA" != yes ]; then
     rm -rf "$CONF_DIR" "$DATA_DIR"
     rm -f "$BIN" "/var/log/$SERVICE.out"
-    echo "  已删除配置、数据目录与二进制"
+    ok '已删除配置、数据目录与二进制'
     if [ -n "$u" ] && [ "$u" != root ] && id "$u" >/dev/null 2>&1; then
       other=$(grep -rl "^User=$u$" /etc/systemd/system/*.service 2>/dev/null | grep -v "^$UNIT\$" | head -1 || true)
       if [ -n "$other" ]; then
-        echo "  账号 $u 仍被 $(basename "$other") 使用，保留"
+        note "账号 $u 仍被 $(basename "$other") 使用，保留"
       else
-        userdel "$u" 2>/dev/null && echo "  已删除服务账号 $u" \
-          || echo "  账号 $u 删除失败（可能属主进程还在），手工清：userdel $u"
+        userdel "$u" 2>/dev/null && ok "已删除服务账号 $u" \
+          || warn "账号 $u 删除失败（可能属主进程还在），手工清：userdel $u"
       fi
     fi
   else
-    echo "  按 --keep-data 保留了配置与数据：$CONF_DIR、$DATA_DIR"
+    note "按 --keep-data 保留了配置与数据：$CONF_DIR、$DATA_DIR"
   fi
 
   # 空壳目录收尾（只在隔离前缀下做，见函数注释）
@@ -686,11 +774,11 @@ do_uninstall() {
 
   log '卸载完成'
   if [ "$keep_helper" = yes ]; then
-    echo "  mtp 命令还在（其它实例仍在用），本实例已从实例清单里摘掉"
+    note 'mtp 命令还在（其它实例仍在用），本实例已从实例清单里摘掉'
   else
-    echo "  mtp 命令已一并删除"
+    note 'mtp 命令已一并删除'
   fi
-  echo "  还没删的：$(ls -d "$CONF_DIR" "$DATA_DIR" 2>/dev/null | tr '\n' ' ')"
+  note "还没删的：$(ls -d "$CONF_DIR" "$DATA_DIR" 2>/dev/null | tr '\n' ' ')"
 }
 
 install_helper() {  # 生成 mtp 快捷命令 + 留一份安装器正文供它调用
@@ -704,7 +792,7 @@ install_helper() {  # 生成 mtp 快捷命令 + 留一份安装器正文供它�
       warn '留底正文里混进了打包标记，说明切割点不对（mtp 仍可用，但请反馈这份安装器）'
     fi
     chmod 0750 "$STORED.tmp"; mv -f "$STORED.tmp" "$STORED"
-    echo "  留底安装器正文 $STORED"
+    note "留底安装器正文 $STORED"
   else
     rm -f "$STORED.tmp"; warn '留底安装器正文失败，跳过快捷命令'; return 0
   fi
@@ -724,6 +812,23 @@ set -uo pipefail
 STORED='@@STORED@@'
 REGISTRY='@@REGISTRY@@'
 PREFIX='@@PREFIX@@'
+
+# 与安装器里的 health_summary 是同一份逻辑（这里是独立脚本，不能去 source 安装器正文，
+# 那份有 28MB 负载和一堆全局副作用）。改一处要记得改两处。
+health_summary() {  # health_summary <json> → 一行结论
+  local j=${1:-} okv st ro rv
+  [ -n "$j" ] || { printf '取不到（API 未启用、没装 curl，或服务没起来）'; return 0; }
+  case $j in *'"ok"'*) : ;; *) printf '返回看不懂: %s' "$(printf '%s' "$j" | cut -c1-90)"; return 0 ;; esac
+  okv=$(printf '%s' "$j" | sed -n 's/.*"ok":[[:space:]]*\([a-z]*\).*/\1/p')
+  st=$(printf '%s' "$j" | sed -n 's/.*"status":[[:space:]]*"\([a-z_]*\)".*/\1/p')
+  ro=$(printf '%s' "$j" | sed -n 's/.*"read_only":[[:space:]]*\([a-z]*\).*/\1/p')
+  rv=$(printf '%s' "$j" | sed -n 's/.*"revision":[[:space:]]*"\([0-9a-f]*\)".*/\1/p' | cut -c1-8)
+  printf 'ok:%s' "${okv:-?}"
+  [ -n "$st" ] && printf '（status %s' "$st" || printf '（'
+  [ -n "$ro" ] && printf '，read_only %s' "$ro"
+  [ -n "$rv" ] && printf '，构建 %s' "$rv"
+  printf '）'
+}
 
 usage() {
   cat <<'U'
@@ -776,7 +881,12 @@ case "$cmd" in
     else
       printf '  状态       %s\n' "$(systemctl is-active "$svc" 2>/dev/null || true)"
       printf '  开机自启   %s\n' "$(systemctl is-enabled "$svc" 2>/dev/null || true)"
-      printf '  重启次数   %s（大于 0 就是在崩溃循环）\n' "$(systemctl show "$svc" -p NRestarts --value 2>/dev/null || true)"
+      # 只在真重启过的时候才附那句提示：每次 status 都跟着「大于 0 就是在崩溃循环」是噪音
+      nr=$(systemctl show "$svc" -p NRestarts --value 2>/dev/null || true)
+      case "${nr:-}" in
+        ''|0) printf '  重启次数   %s\n' "${nr:-未知}" ;;
+        *)    printf '  重启次数   %s ← 大于 0 就是崩过并自动拉起（mtp logs 看原因）\n' "$nr" ;;
+      esac
       printf '  启动于     %s\n' "$(systemctl show "$svc" -p ActiveEnterTimestamp --value 2>/dev/null || true)"
     fi
     if ! info=$(run --show-info 2>/dev/null) || [ -z "$info" ]; then
@@ -816,7 +926,11 @@ case "$cmd" in
     if [ -n "${api:-}" ] && [ -f "$api" ]; then
       a=$(awk '/^[[:space:]]*\[server\.api\]/{f=1;next} /^[[:space:]]*\[/{f=0} f && /^[[:space:]]*listen/{print}' "$api" \
            | tr -d ' "' | sed 's/^listen=//' | cut -d: -f2)
-      [ -n "$a" ] && printf '  健康检查   %s\n' "$(curl -s --max-time 5 "http://127.0.0.1:$a/v1/health" || echo '取不到（没有 curl，或 API 没开）')"
+      if [ -n "$a" ]; then
+        # 折叠版健康检查：以前这里直接把 /v1/health 那 200 多字符 JSON 原样打印，
+        # 终端一窄就折成三四行，status 的输出形状全乱（下面 health_summary 里有说明）
+        printf '  健康检查   %s\n' "$(health_summary "$(curl -s --max-time 5 "http://127.0.0.1:$a/v1/health" || true)")"
+      fi
     fi
     printf '\n'
     printf '%s\n' "$info"
@@ -863,40 +977,75 @@ HELP
   # 所以最后必须显式确认东西真的在，别让用户以为有 mtp 命令。
   [ -x "$HELPER" ] && [ -f "$STORED" ] \
     || { warn '快捷命令没能生成（安装本身已完成，但 mtp 命令不可用，原因见上）'; return 0; }
-  echo "  快捷命令 $HELPER（mtp status / mtp link / mtp port <端口> / mtp secret）"
+  note "快捷命令 $HELPER（mtp status / mtp link / mtp port <端口> / mtp secret）"
 }
 
 # -------------------------------------------------------------------- 动作 --
 [ "$(id -u)" = "0" ] || die "需要 root（sudo bash $0）"
 
 menu_pick_action() {
-  local in installed='未安装'
+  local in installed st auto port n inst menu_def
+  installed='未安装'
   [ -f "$CONF" ] && installed='已安装'
-  cat <<EOF
+  # 状态/端口从现成的地方读（单元 + 配置文件）。读不出来就整格不显示：
+  # 菜单是给人看一眼「现在装的是什么」的，不能因为探测失败就报错或卡住。
+  st=''; auto=''; port=''
+  if [ -f "$UNIT" ] && cmd_have systemctl; then
+    st=$(systemctl is-active "$SERVICE" 2>/dev/null || true)
+    auto=$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)
+  fi
+  if [ -f "$CONF" ]; then
+    port=$(conf_get "$CONF" server port 2>/dev/null || true)
+  fi
+  n=0; inst=''
+  if [ -f "$REGISTRY" ]; then
+    inst=$(grep . "$REGISTRY" 2>/dev/null | tr '\n' ' ' || true)
+    n=$(printf '%s\n' "$inst" | grep -c . || true)
+  fi
+  # 说明列对齐到第 26 列。中文按 2 格手工数出来的 —— printf %-Ns 按「字节」补空格，
+  # 一个中文 3 字节 2 格，用 %-N 会把整列拉歪。
+  menu_print() {
+    cat <<EOF
 
-  mtp-proxy 管理菜单        实例: $SERVICE（$installed）
-  配置: $CONF
-  ----------------------------------------
-    1) 安装 / 重新配置
-    2) 卸载
-    3) 修改端口            （secret 与其它设置不动）
-    4) 修改 secret         （端口与其它设置不动）
-    5) 看接入信息          （链接地址 / 服务器 / 端口 / secret）
-    0) 退出，不做任何改动
-  ----------------------------------------
-  运行状态之类的快捷命令：mtp status、mtp link、mtp logs
+  mtp-proxy 管理菜单
+  实例: $SERVICE（$installed）
 EOF
+    if [ "$YES" != yes ]; then
+      # 值都是 ASCII（active/enabled/端口数字），所以 %-9s 安全，能把两行的第二列对齐
+      [ -n "$st" ]   && printf '  状态: %-9s 开机自启: %s\n' "$st" "${auto:-未知}"
+      [ -n "$port" ] && printf '  监听: %-9s 服务账号: %s\n' "$port" "$RUN_USER"
+      [ "$n" -gt 1 ] && printf '  本机实例: %s\n  （多实例请用 --service 指定，或 mtp -s <名字>）\n' "$inst"
+      printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
+    fi
+    printf '  配置: %s\n' "$CONF"
+    cat <<EOF
+  1) 安装 / 重新配置     改限速/配额/模式也走这里，secret 自动沿用
+  2) 卸载                默认连配置与数据一起删，会再问一句
+  3) 修改端口            secret 与其它设置不动
+  4) 修改 secret         端口与其它设置不动（旧链接作废）
+  5) 看接入信息          链接地址 / 服务器 / 端口 / secret
+  0) 退出                不做任何改动
+EOF
+    [ "$YES" != yes ] && printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
+    printf '  运行状态之类的快捷命令：mtp status、mtp link、mtp logs\n'
+  }
+  menu_print
+  # 默认值 = 屏幕上打印的那个数：没装过 → 1（安装）；已装 → 5（只看接入信息）。
+  # 已装时把回车指向「重新配置」太危险 —— 那会重写配置并重启服务，误碰一下就把代理断了。
+  if [ "$installed" = 未安装 ]; then menu_def=1; else menu_def=5; fi
   while :; do
-    printf '选择 [%s]: ' "$( [ "$installed" = 未安装 ] && echo 1 || echo 5 )"
+    printf '选择 [%s]: ' "$menu_def"
     in=''; IFS= read -r in || { echo; ACTION=install; return 0; }   # EOF → 取默认，绝不卡死
     case "${in:-}" in
-      ''|1) ACTION=install; return ;;
-      2)    ACTION=uninstall; return ;;
-      3)    ACTION=change-port; return ;;
-      4)    ACTION=rotate-secret; return ;;
-      5)    ACTION=show-info; return ;;
+      '') ACTION=$([ "$menu_def" = 1 ] && echo install || echo show-info); return ;;
+      '?') menu_print; continue ;;
+      1)  ACTION=install; return ;;
+      2)  ACTION=uninstall; return ;;
+      3)  ACTION=change-port; return ;;
+      4)  ACTION=rotate-secret; return ;;
+      5)  ACTION=show-info; return ;;
       0|q|Q|quit|exit) echo '未做任何改动'; exit 0 ;;
-      *) warn '请输入 1-5 或 0'; continue ;;
+      *) warn '请输入 1-5 或 0（输 ? 重看菜单）'; continue ;;
     esac
   done
 }
@@ -920,8 +1069,11 @@ esac
 # -------------------------------------------------------- 预检查（仅安装） --
 [ "$(uname -m)" = "x86_64" ] || die "产物是 x86_64，本机是 $(uname -m)，不匹配"
 log "环境检查"
-echo "内核 $(uname -r) / arch $(uname -m)"
-command -v systemctl >/dev/null && echo "systemd 可用" || { echo "没有 systemd，改用 --no-systemd 手工运行"; USE_SYSTEMD=no; }
+note "内核 $(uname -r) / arch $(uname -m)"
+if command -v systemctl >/dev/null; then ok 'systemd 可用'; else
+  warn '没有 systemd，改用 --no-systemd 手工运行'
+  USE_SYSTEMD=no
+fi
 locate_binary
 check_binary
 
@@ -929,12 +1081,139 @@ case "$MODE" in secure|secure+classic|classic) : ;; *) MODE='' ;; esac
 case "$QUOTA_PERIOD" in daily|weekly|monthly|none) : ;; *) QUOTA_PERIOD='' ;; esac
 
 # ---------------------------------------------------------------- 收集配置 --
-log "引导设置（直接回车用中括号里的默认值）"
-ask PORT       '监听端口'            "$PORT"     '^[0-9]{2,5}$'
-[ "$PORT" -ge 1 ] && [ "$PORT" -le 65534 ] || die "端口范围 1-65534"
-ask LISTEN_IP  '绑定地址'            "$LISTEN_IP"
-ask MODE       '模式 secure | secure+classic | classic' "$MODE" '^(secure|secure\+classic|classic)$'
-ask USERNAME   '用户名（仅用于管理）' "$USERNAME" '^[A-Za-z0-9_-]{1,32}$'
+# 每一项都带一段说明（第 5 个参数），交互时输 ? 就能看到，不必去翻 README。
+# 文案的原则：说清「这个值是谁在用什么时候用」+「填错了会怎样」+「装完怎么改」。
+H_PORT='对外的代理端口，客户端就连它（常见 8443/9443/20123）。云主机要在安全组放行同一个端口；
+  端口被别的进程占着会拒绝安装并告诉你占用者。装完改：mtp port <端口>'
+H_LISTEN='0.0.0.0 = 所有网卡都听（默认，正常就这么填）。只想在本机试一下才填 127.0.0.1'
+H_MODE='secure = 链接里的 secret 前面加 dd 前缀（更安全，推荐）；classic = 老协议，secret 就是裸值；
+  secure+classic = 两种都收。tls 这一项恒为 false：本产物不做真 TLS，也不做 fake TLS 的外观'
+H_USER='只是配置文件里的键名，客户端不会用到它。限速/配额是按这个名字挂在 [access.user_*] 表上的，
+  改名那些表要跟着改（对不上 telemt 会拒绝启动）。只给自己用一条就够；想每人一把密钥、分别算流量，
+  就多写几条（安装器一次只写一条，之后的用 ops/apply-limits.sh 或手工加）'
+H_SECRET='选 no = 随机生成一把（推荐，够用）。选 yes = 你自己给，必须正好 32 位十六进制，
+  常用于把旧密钥原样迁到新机器。这 32 位才是访问凭据：客户端里填的就是它，泄露等于把代理交出去'
+H_HEX='正好 32 位十六进制（0-9a-f，大小写都行）。自己生成一份：od -An -tx1 -N16 /dev/urandom | tr -d " \n"'
+H_HOST='打印进链接里给客户端填的地址，本机探测到的值一般就是对的。有域名填域名（IP 变了不必改链接），
+  纯 IP 也行。这一项只影响打印出来的链接长什么样，填错了服务照样起，装完用 mtp link 复核即可'
+H_LIMITS='给这个用户加并发/来源 IP/流量配额/带宽上限，写进 [access.user_*] 表。
+  只给自己用可以全不设；要借给别人就用它兜着（至少设来源 IP 数 + 限速）。装完也能改：
+  重跑那一行安装命令带上对应参数（secret 会自动沿用）'
+H_CONNS='这一把密钥能同时建立多少根 TCP 连接，0 = 不限。手机和电脑各自会占几根，给太小会明显卡顿'
+H_IPS='同一把密钥允许多少个不同来源 IP 同时在用，0 = 不限。这一项是防密钥被人转送给一群人'
+H_QUOTA='每个周期允许跑多少 GB（上下行合计），0 = 不限。 telemt 把已用量存在数据目录里，重启不丢'
+H_PERIOD='daily / weekly / monthly / none。填 none 表示不按周期重置，此时上面的 GB 配额不生效'
+H_DOWN='下行限速 Mbps，0 = 不限。换算：1 MB/s ≈ 8 Mbps，所以 30 Mbps ≈ 3.7 MB/s'
+H_UP='上行限速 Mbps，0 = 不限（上行是你发出去的量，看图/发视频时更吃上行）'
+H_API='本机的控制/查询 API 端口，只绑 127.0.0.1，不对外网监听 —— 它和 8443 那个对外端口是两回事。
+  填 0 = 彻底关掉，少一个监听端口。留着它才有：mtp status 的「健康检查」给确定答案（到 Telegram
+  数据中心的路径通不通）、curl http://127.0.0.1:<端口>/v1/users 看每条密钥的实时用量、
+  ops/tools 下那几个校验脚本能跑。不想开就填 0，功能上没有任何影响'
+H_SYSTEMD='装成 systemd 服务并开机自启（推荐）：崩溃自动拉起、可 mtp restart/logs、重启机器自己回来。
+  选 no 就只是把进程用 setsid 拉起来，日志在 /var/log/<服务名>.out，机器重启后不会自己起来'
+
+# 重配置时先拿「现有配置里的值」当默认值。v1.0.8 及更早只沿用 secret，端口/绑定/模式/用户名/
+# 限速会退回 8443/0.0.0.0/secure/me/默认档：只重跑那一行命令（README 的写法，不带 --port）的人，
+# 交互时被问到 [8443] 会以为没记住旧端口，而 --yes 重跑则真的把端口悄悄换掉了 —— 客户端立刻连不上。
+# 显式给过参数的那几项以命令行为准（*_{GIVEN} 标记）。
+# 判数字一律用 is_num（case 实现），不写 `printf | grep -q`：本脚本开着 pipefail，
+# 生产者撞上提前关闭的管道会吃 SIGPIPE 退 141，整条流水线会被误判成失败。
+is_num() { case ${1:-} in ''|*[!0-9]) return 1 ;; *) return 0 ;; esac; }
+if [ -f "$CONF" ]; then
+  INHERITED=''
+  p_port=$(conf_get "$CONF" server port 2>/dev/null || true)
+  if [ "$PORT_GIVEN" != yes ] && is_num "$p_port"; then
+    PORT=$p_port; INHERITED="$INHERITED / 端口 $p_port"
+  fi
+  # [[server.listeners]] 是「表数组」，conf_get 只认 [表名]，这里单独按那一节取 ip。
+  # 整个 awk 程序写在一行里：不用 `\` 续行 —— 续行在不同 awk 实现里的处理正是 v1.0.8
+  # 那类「老 mawk 静默读不出值」的坑，读不出 ip 就等于悄悄把绑定地址改回 0.0.0.0。
+  p_listen=$(awk '/^\[\[server\.listeners\]\]/{f=1;next} /^[[:space:]]*\[/{f=0} f && /^[[:space:]]*ip[[:space:]]*=/{print;exit}' "$CONF" 2>/dev/null \
+             | tr -d ' "' | sed 's/^ip=//')
+  if [ "$LISTEN_IP_GIVEN" != yes ] && [ -n "$p_listen" ]; then
+    LISTEN_IP=$p_listen; INHERITED="$INHERITED / 绑定 $p_listen"
+  fi
+  p_mode=$(mode_from_conf "$CONF" 2>/dev/null || true)
+  case "$p_mode" in secure|secure+classic|classic)
+    if [ "$MODE_GIVEN" != yes ]; then MODE=$p_mode; INHERITED="$INHERITED / 模式 $p_mode"; fi ;;
+  esac
+  p_user=$(conf_first_user "$CONF" 2>/dev/null | cut -f1)
+  if [ "$USERNAME_GIVEN" != yes ] && printf '%s' "$p_user" | grep -Eq '^[A-Za-z0-9_-]{1,32}$'; then
+    USERNAME=$p_user; INHERITED="$INHERITED / 用户名 $p_user"
+  fi
+  p_host=$(conf_get "$CONF" general.links public_host 2>/dev/null || true)
+  if [ "$PUBLIC_HOST_GIVEN" != yes ] && [ -n "$p_host" ]; then
+    PUBLIC_HOST=$p_host; INHERITED="$INHERITED / 客户端地址 $p_host"
+  fi
+  p_api_on=$(conf_get "$CONF" server.api enabled 2>/dev/null || true)
+  p_api=$(conf_get "$CONF" server.api listen 2>/dev/null || true); p_api=${p_api##*:}
+  if [ "$API" = yes ] && [ "$API_PORT_GIVEN" != yes ]; then
+    if is_num "$p_api"; then
+      API_PORT=$p_api; INHERITED="$INHERITED / 控制 API $p_api"
+    elif [ "$p_api_on" = false ]; then
+      API_PORT=0; INHERITED="$INHERITED / 控制 API 本来就是关的"
+    fi
+  fi
+  # 使用限制也一并沿用：只重跑那一行命令的人不该被悄悄改了限速/配额。
+  # 换算必须整除才认（apply-limits.sh 之类可能写过非整 GB / 非整 Mbps 的值），否则宁可用默认值
+  # 重问一遍 —— 把 37.5 GB 读成 37 GB 再写回去，等于「读配置把配置读小了」。
+  p_c=$(conf_get "$CONF" access.user_max_tcp_conns "$USERNAME" 2>/dev/null || true)
+  p_i=$(conf_get "$CONF" access.user_max_unique_ips "$USERNAME" 2>/dev/null || true)
+  p_q=$(conf_get "$CONF" access.user_data_quota "$USERNAME" 2>/dev/null || true)
+  p_p=$(conf_get "$CONF" access.user_quota_periods "$USERNAME" 2>/dev/null || true)
+  p_up=$(conf_get "$CONF" "access.user_rate_limits.$USERNAME" up_bps 2>/dev/null || true)
+  p_dn=$(conf_get "$CONF" "access.user_rate_limits.$USERNAME" down_bps 2>/dev/null || true)
+  # 命令行给了限制参数 = 明确想要限制：旧配置没开也照开（--no-limits 是另一种明确表态，不走这里）
+  any_limits_given=no
+  for g in "$MAX_CONNS_GIVEN" "$MAX_IPS_GIVEN" "$QUOTA_GB_GIVEN" \
+           "$QUOTA_PERIOD_GIVEN" "$UP_MBPS_GIVEN" "$DOWN_MBPS_GIVEN"; do
+    [ "$g" = yes ] && any_limits_given=yes
+  done
+  li=''
+  if [ "$WITH_LIMITS" != "no" ]; then
+    if [ -z "$p_c$p_i$p_q$p_p$p_up$p_dn" ]; then
+      if [ "$any_limits_given" = yes ]; then
+        WITH_LIMITS=yes; LIMITS_FROM_CONF=no
+        INHERITED="$INHERITED / 这次按命令行给的参数加上使用限制"
+      else
+        WITH_LIMITS=no; LIMITS_FROM_CONF=yes
+        INHERITED="$INHERITED / 使用限制本来就是没开的"
+      fi
+    else
+      LIMITS_FROM_CONF=yes
+      # 每一项都要看「命令行有没有明确给过」：给了就以命令行为准。这一条是回归抓出来的 ——
+      # 上一版这里无条件覆盖，于是 `--down-mbps 30` 重跑被旧配置里的 50 顶掉，
+      # 人以为改了，写出去的还是老值（比退回默认档更隐蔽）。
+      if [ "$MAX_CONNS_GIVEN" != yes ] && is_num "$p_c"; then MAX_CONNS=$p_c; li="$li 并发 $p_c"; fi
+      if [ "$MAX_IPS_GIVEN" != yes ]   && is_num "$p_i"; then MAX_IPS=$p_i;  li="$li IP $p_i"; fi
+      if [ "$QUOTA_PERIOD_GIVEN" != yes ]; then
+        case "$p_p" in daily|weekly|monthly|none) QUOTA_PERIOD=$p_p; li="$li 周期 $p_p" ;; esac
+      fi
+      if [ "$QUOTA_GB_GIVEN" != yes ]  && is_num "$p_q" && [ $(( p_q % 1073741824 )) = 0 ]; then
+        QUOTA_GB=$(( p_q / 1073741824 )); li="$li 配额 ${QUOTA_GB}GB"
+      fi
+      if [ "$DOWN_MBPS_GIVEN" != yes ] && is_num "$p_dn" && [ $(( p_dn % 1000000 )) = 0 ]; then
+        DOWN_MBPS=$(( p_dn / 1000000 )); li="$li 下行 ${DOWN_MBPS}Mbps"
+      fi
+      if [ "$UP_MBPS_GIVEN" != yes ]   && is_num "$p_up" && [ $(( p_up % 1000000 )) = 0 ]; then
+        UP_MBPS=$(( p_up / 1000000 )); li="$li 上行 ${UP_MBPS}Mbps"
+      fi
+      [ -n "$li" ] && INHERITED="$INHERITED / 限制${li}"
+    fi
+  fi
+  [ -n "$INHERITED" ] && ok "重新配置，沿用现有配置的：${INHERITED# / }（想改就在命令里带上对应参数）"
+fi
+
+log '引导设置（直接回车用中括号里的默认值；输 ? 看这一项说明，输 q 放弃退出）'
+gsec '监听与模式'
+ask PORT       '监听端口'            "$PORT"     '^[0-9]{1,5}$'              "$H_PORT"
+# 第 4 个参数是「校验正则」、第 5 个才是说明：没有正则的项必须显式传 ''，
+# 否则说明文字会被当成正则，任何输入都判不合法（第一版就在这里踩了 LISTEN_IP/PUBLIC_HOST）
+ask LISTEN_IP  '绑定地址'            "$LISTEN_IP"  ''                         "$H_LISTEN"
+ask MODE       '模式 secure | secure+classic | classic' "$MODE" '^(secure|secure\+classic|classic)$' "$H_MODE"
+
+gsec '接入凭据'
+ask USERNAME   '用户名（仅用于管理）' "$USERNAME" '^[A-Za-z0-9_-]{1,32}$'     "$H_USER"
 
 # 重配置时默认沿用已有配置里的 secret。secret 就是访问凭据，客户端里存的就是它：
 # 换端口、改限速本来不该让已接入的客户端失效，所以只要没明确要新的，就从旧配置的
@@ -953,40 +1232,64 @@ if [ -f "$CONF" ]; then
 fi
 if [ "$NEW_SECRET" = no ] && [ "$SECRET" = auto ] && [ -n "$OLD_SECRET" ]; then
   SECRET=$OLD_SECRET
-  warn '检测到已有配置，本次沿用其中的 secret：改端口/限速不会让已接入的客户端失效。要换新的用 --new-secret，或直接 --secret <32位十六进制>'
+  # 这是正常情况，不该用「警告」的颜色吓人；但必须显眼 —— 它是「你的链接没变」的唯一凭据
+  ok   '检测到已有配置，本次沿用其中的 secret：改端口/限速不会让已接入的客户端失效'
+  note '要换新的用 --new-secret，或直接 --secret <32位十六进制>'
 fi
 if [ "$NEW_SECRET" = yes ] && [ -n "$OLD_SECRET" ]; then
   warn '按 --new-secret 生成新 secret：所有已接入客户端的链接都会失效，需要重新导入'
 fi
 if [ "$SECRET" = "auto" ]; then
-  yn  ASK_SECRET '自己输入 secret？（选 no 则随机生成）' no
+  yn  ASK_SECRET '自己输入 secret？（选 no 则随机生成）' no "$H_SECRET"
   if [ "${ASK_SECRET:-no}" = "yes" ]; then
-    ask SECRET '32 位十六进制 secret' '' '^[0-9a-f]{32}$'
+    ask SECRET '32 位十六进制 secret' '' '^[0-9a-f]{32}$' "$H_HEX"
   fi
 fi
 [ "$SECRET" = "auto" ] && SECRET=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
 
+gsec '客户端地址'
 if [ "$PUBLIC_HOST" = "auto" ]; then
   DETECTED=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
   [ -z "$DETECTED" ] && DETECTED=$(curl -4 -fsS --max-time 8 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
-  ask PUBLIC_HOST '客户端要连的地址（IP 或域名）' "${DETECTED:-127.0.0.1}"
+  PUBLIC_HOST=${DETECTED:-127.0.0.1}
 fi
+# 这一问始终问（重新配置时默认值就是上面沿用到的旧地址）：以前只在 auto 时问，
+# 于是重配置的人根本没法在屏幕上改这一项
+ask PUBLIC_HOST '客户端要连的地址（IP 或域名）' "$PUBLIC_HOST" '' "$H_HOST"
 
-if [ "$WITH_LIMITS" != "no" ]; then
-  yn WITH_LIMITS '加使用限制（并发/来源 IP/流量配额/限速）？' yes
+gsec '使用限制'
+# 旧配置没开限制时（沿用成 no）也照问一句，默认值就是 no：不然「这次开始加限制」的人
+# 只能去背命令行参数。反过来 --no-limits 是明确表达过的意思，不再追问。
+if [ "$WITH_LIMITS" != "no" ] || [ "$LIMITS_FROM_CONF" = yes ]; then
+  yn WITH_LIMITS '加使用限制（并发/来源 IP/流量配额/限速）？' "$WITH_LIMITS" "$H_LIMITS"
 fi
 if [ "$WITH_LIMITS" = "yes" ]; then
-  ask MAX_CONNS    '单用户最大并发 TCP 连接数'        "$MAX_CONNS"  '^[0-9]{1,4}$'
-  ask MAX_IPS      '同一 secret 允许的不同来源 IP 数' "$MAX_IPS"    '^[0-9]{1,4}$'
-  ask QUOTA_GB     '每周期流量配额（GB，0=不限）'      "$QUOTA_GB"  '^[0-9]{1,6}$'
-  ask QUOTA_PERIOD '配额重置周期 daily|weekly|monthly|none' "$QUOTA_PERIOD" '^(daily|weekly|monthly|none)$'
-  ask DOWN_MBPS    '下行限速 Mbps（0=不限）'           "$DOWN_MBPS" '^[0-9]{1,5}$'
-  ask UP_MBPS      '上行限速 Mbps（0=不限）'           "$UP_MBPS"   '^[0-9]{1,5}$'
+  ask MAX_CONNS    '单用户最大并发 TCP 连接数'        "$MAX_CONNS"  '^[0-9]{1,4}$' "$H_CONNS"
+  ask MAX_IPS      '同一 secret 允许的不同来源 IP 数' "$MAX_IPS"    '^[0-9]{1,4}$' "$H_IPS"
+  ask QUOTA_GB     '每周期流量配额（GB，0=不限）'      "$QUOTA_GB"  '^[0-9]{1,6}$' "$H_QUOTA"
+  ask QUOTA_PERIOD '配额重置周期 daily|weekly|monthly|none' "$QUOTA_PERIOD" '^(daily|weekly|monthly|none)$' "$H_PERIOD"
+  ask DOWN_MBPS    '下行限速 Mbps（0=不限）'           "$DOWN_MBPS" '^[0-9]{1,5}$' "$H_DOWN"
+  ask UP_MBPS      '上行限速 Mbps（0=不限）'           "$UP_MBPS"   '^[0-9]{1,5}$' "$H_UP"
 fi
 
-ask API_PORT '控制 API 端口（仅绑 127.0.0.1，0=不启用）' "$API_PORT" '^[0-9]{2,5}$'
-[ "$API_PORT" = "0" ] && API=no
-if [ "$USE_SYSTEMD" = "yes" ]; then yn USE_SYSTEMD '安装 systemd 服务并开机自启？' yes; fi
+gsec '控制与自启'
+# 正则以前是 {2,5}：屏幕上写着「0=不启用」，可交互时真填 0 会被当成非法值重问 —— 只能靠
+# 命令行 --api-port 0 绕过去。放宽到 1 位，让提示语和校验一致
+ask API_PORT '控制 API 端口（仅绑 127.0.0.1，0=不启用）' "$API_PORT" '^[0-9]{1,5}$' "$H_API"
+if [ "$USE_SYSTEMD" = "yes" ]; then yn USE_SYSTEMD '安装 systemd 服务并开机自启？' yes "$H_SYSTEMD"; fi
+
+# 提问全部收完，再做一遍范围校验：确认那一步按 b 回头改某一项后也会重跑这里
+validate_settings() {
+  printf '%s' "$PORT" | grep -Eq '^[0-9]+$' || die "端口要是数字: $PORT"
+  [ "$PORT" -ge 1 ] && [ "$PORT" -le 65534 ] || die "端口范围 1-65534"
+  [ "$API_PORT" = "0" ] && API=no
+  if [ "$API" = yes ]; then
+    [ "$API_PORT" -le 65534 ] || die "控制 API 端口 $API_PORT 超出范围（1-65534），或填 0 关掉它"
+  fi
+  case "$MODE" in secure|secure+classic|classic) : ;; *) die "模式不合法: $MODE" ;; esac
+  case "$QUOTA_PERIOD" in daily|weekly|monthly|none) : ;; *) die "配额周期不合法: $QUOTA_PERIOD" ;; esac
+}
+validate_settings
 
 # ------------------------------------------------------------- 端口占用预检 --
 # 不要等启动失败才发现端口被占。但要区分"别人占着"和"我们自己占着"：
@@ -997,28 +1300,32 @@ if [ "$PORT_ST" = 0 ]; then
   OWN=no
   if [ "$USE_SYSTEMD" = "yes" ] && port_owner_is_self "$PORT"; then OWN=yes; fi
   if [ "$OWN" = "yes" ]; then
-    echo "$PORT 由本服务（pid $(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)）自己在听 → 视为重新配置，稍后会先 stop 再 start"
+    ok "$PORT 由本服务（pid $(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)）自己在听 → 视为重新配置，稍后会先 stop 再 start"
     STOP_FIRST=yes
   else
     if cmd_have ss; then ss -Htlnp "( sport = :$PORT )" 2>/dev/null | head -2; fi
-    die "端口 $PORT 已被其它进程占用，换一个（--port 9443）或先停掉占用者"
+    bad "$PORT 已被其它进程占用"
+    die "换一个端口（--port 9443，或交互时重填）；也可以先停掉上面那个占用者"
   fi
 elif [ "$PORT_ST" = 3 ]; then
   warn "本机没有 ss/netstat，跳过端口占用预检；真被占用的话启动阶段会报出来"
 else
-  echo "$PORT 空闲"
+  ok "$PORT 空闲"
 fi
 
 # WITH_LIMITS 恒为非空（yes/no），所以不能用 ${WITH_LIMITS:+...} —— 那样无论选没选限制
 # 都会把明细拼上去，摘要会显示成"no（并发 8 / IP 3 ...）"这种自相矛盾的话
-if [ "$WITH_LIMITS" = "yes" ]; then
-  LIMITS_NOTE="yes（并发 $MAX_CONNS / IP $MAX_IPS / 配额 $QUOTA_GB GB 每 $QUOTA_PERIOD / 限速 ${DOWN_MBPS}↓ ${UP_MBPS}↑ Mbps）"
-else
-  LIMITS_NOTE="no"
-fi
-
-log "将写入的配置"
-CATALOG="  二进制     $BIN
+print_plan() {  # 摘要：确认那一步按 b 改完某一项后要重打一遍，所以做成函数而不是流水账
+  local api_note
+  if [ "$WITH_LIMITS" = "yes" ]; then
+    LIMITS_NOTE="yes（并发 $MAX_CONNS / IP $MAX_IPS / 配额 $QUOTA_GB GB 每 $QUOTA_PERIOD / 限速 ${DOWN_MBPS}↓ ${UP_MBPS}↑ Mbps）"
+  else
+    LIMITS_NOTE="no"
+  fi
+  # API 关掉时别写成「no (127.0.0.1:0)」：那看着像真有个 0 号端口，其实是什么都没监听
+  if [ "$API" = yes ]; then api_note="yes (127.0.0.1:$API_PORT)"; else api_note="no（不监听任何端口）"; fi
+  log '将写入的配置'
+  CATALOG="  二进制     $BIN
   配置       $CONF
   数据目录   $DATA_DIR
   服务账号   $RUN_USER $(id "$RUN_USER" >/dev/null 2>&1 && echo '(已存在)' || echo '(将新建)')
@@ -1028,20 +1335,96 @@ CATALOG="  二进制     $BIN
   secret     $SECRET
   客户端地址 $PUBLIC_HOST
   使用限制   $LIMITS_NOTE
-  控制 API   $API (127.0.0.1:$API_PORT)
+  控制 API   $api_note
   systemd    $USE_SYSTEMD"
-echo "$CATALOG"
-if [ "$YES" != "yes" ]; then yn GO '确认执行？' yes; [ "${GO:-yes}" = "yes" ] || { echo '已取消，未改动系统'; exit 0; }; fi
+  printf '%s\n' "$CATALOG"
+  [ "$YES" = yes ] && return 0
+  printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
+  note 'yes = 按上面的写入 · no = 放弃（一个文件都不改） · b = 回头只改其中一项'
+}
+
+edit_one() {  # 摘要按 b：只回头改某一项。改完回到摘要重新确认，其余值原样不动
+  local ch
+  printf '  %s\n' "$RULE"
+  printf '   1) 监听端口     %s\n' "$PORT"
+  printf '   2) 绑定地址     %s\n' "$LISTEN_IP"
+  printf '   3) 模式         %s\n' "$MODE"
+  printf '   4) 用户名       %s\n' "$USERNAME"
+  printf '   5) secret       %s\n' "$SECRET"
+  printf '   6) 客户端地址   %s\n' "$PUBLIC_HOST"
+  if [ "$WITH_LIMITS" = "yes" ]; then
+    printf '   7) 最大并发     %s\n' "$MAX_CONNS"
+    printf '   8) 来源 IP 数   %s\n' "$MAX_IPS"
+    printf '   9) 配额 GB      %s\n' "$QUOTA_GB"
+    printf '  10) 配额周期     %s\n' "$QUOTA_PERIOD"
+    printf '  11) 下行限速     %s\n' "$DOWN_MBPS"
+    printf '  12) 上行限速     %s\n' "$UP_MBPS"
+  fi
+  printf '  13) 控制 API     %s（0 = 关掉）\n' "$API_PORT"
+  printf '  14) systemd     %s\n' "$USE_SYSTEMD"
+  printf '要改哪一项（回车或 q = 不改，回到摘要）: '
+  ch=''; IFS= read -r ch || { echo; return 0; }
+  case "${ch:-}" in
+    ''|q|Q) return 0 ;;
+    1) ask PORT '监听端口' "$PORT" '^[0-9]{1,5}$' "$H_PORT" ;;
+    2) ask LISTEN_IP '绑定地址' "$LISTEN_IP" '' "$H_LISTEN" ;;
+    3) ask MODE '模式 secure | secure+classic | classic' "$MODE" '^(secure|secure\+classic|classic)$' "$H_MODE" ;;
+    4) ask USERNAME '用户名（仅用于管理）' "$USERNAME" '^[A-Za-z0-9_-]{1,32}$' "$H_USER" ;;
+    5) edit_secret ;;
+    6) ask PUBLIC_HOST '客户端要连的地址（IP 或域名）' "$PUBLIC_HOST" '' "$H_HOST" ;;
+    7)  [ "$WITH_LIMITS" = yes ] && ask MAX_CONNS '单用户最大并发 TCP 连接数' "$MAX_CONNS" '^[0-9]{1,4}$' "$H_CONNS" ;;
+    8)  [ "$WITH_LIMITS" = yes ] && ask MAX_IPS '同一 secret 允许的不同来源 IP 数' "$MAX_IPS" '^[0-9]{1,4}$' "$H_IPS" ;;
+    9)  [ "$WITH_LIMITS" = yes ] && ask QUOTA_GB '每周期流量配额（GB，0=不限）' "$QUOTA_GB" '^[0-9]{1,6}$' "$H_QUOTA" ;;
+    10) [ "$WITH_LIMITS" = yes ] && ask QUOTA_PERIOD '配额重置周期 daily|weekly|monthly|none' "$QUOTA_PERIOD" '^(daily|weekly|monthly|none)$' "$H_PERIOD" ;;
+    11) [ "$WITH_LIMITS" = yes ] && ask DOWN_MBPS '下行限速 Mbps（0=不限）' "$DOWN_MBPS" '^[0-9]{1,5}$' "$H_DOWN" ;;
+    12) [ "$WITH_LIMITS" = yes ] && ask UP_MBPS '上行限速 Mbps（0=不限）' "$UP_MBPS" '^[0-9]{1,5}$' "$H_UP" ;;
+    13) ask API_PORT '控制 API 端口（仅绑 127.0.0.1，0=不启用）' "$API_PORT" '^[0-9]{1,5}$' "$H_API" ;;
+    14) yn USE_SYSTEMD '安装 systemd 服务并开机自启？' "$USE_SYSTEMD" "$H_SYSTEMD" ;;
+    *)  warn '没有这一项编号'; return 0 ;;
+  esac
+  validate_settings
+}
+
+edit_secret() {  # 摘要里改 secret：这一步必须把后果说清楚（换值 = 旧链接全作废）
+  note 'no = 保持现在这把（已接入的客户端不受影响）'
+  note 'yes = 换新的（下方打印的旧链接立刻作废，客户端要重新导入）'
+  yn NEW_SECRET '换成新 secret？' no
+  [ "$NEW_SECRET" = yes ] || return 0
+  yn ASK_SECRET '手工输入 secret？（选 no 则随机生成）' no "$H_SECRET"
+  if [ "${ASK_SECRET:-no}" = "yes" ]; then
+    ask SECRET '32 位十六进制 secret' '' '^[0-9a-f]{32}$' "$H_HEX"
+  else
+    SECRET=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    ok "已随机生成新 secret：$SECRET"
+  fi
+}
+
+confirm_plan() {
+  local in
+  while :; do
+    printf '确认执行？ [yes]: '
+    in=''; IFS= read -r in || { echo; in=yes; }        # EOF：非交互进不到这儿，兜底按默认 yes
+    case "$in" in
+      ''|y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) echo '已取消，未改动系统'; exit 0 ;;
+      b|B) edit_one; print_plan; continue ;;
+      *) warn '回答 yes / no / b（b = 回头只改其中一项）' ;;
+    esac
+  done
+}
+
+print_plan
+if [ "$YES" != "yes" ]; then confirm_plan; fi
 [ "$DRY" = "yes" ] && { log "dry-run：到此为止，不写盘"; exit 0; }
 
 # ---------------------------------------------------- middle-end 可达性 --
 log '探测 Telegram middle-end（8888）'
 ME=true
 for h in 149.154.175.100 149.154.167.91 149.154.171.5 149.154.175.50; do
-  if timeout 6 bash -c "echo > /dev/tcp/$h/8888" 2>/dev/null; then echo "  $h:8888 可达"; break; fi
-  echo "  $h:8888 不通"; ME=false
+  if timeout 6 bash -c "echo > /dev/tcp/$h/8888" 2>/dev/null; then ok "$h:8888 可达"; break; fi
+  note "$h:8888 不通"; ME=false
 done
-[ "$ME" = "false" ] && echo '  全部不通 → 用 Direct 直连 DC（8888 常被机房过滤，属正常）'
+[ "$ME" = "false" ] && note '全部不通 → 用 Direct 直连 DC（8888 常被机房过滤，属正常）'
 
 # ------------------------------------------------------ 服务用户与目录 --
 # 必须在写配置之前创建用户。配置要 chown root:$RUN_USER + 0640，用户不存在时这条 chown
@@ -1054,7 +1437,7 @@ id "$RUN_USER" >/dev/null 2>&1 \
   || die "创建服务账号 $RUN_USER 失败（它要留给服务专用；换一名：--run-user 别的名字）"
 mkdir -p "$CONF_DIR" "$DATA_DIR" || die "创建 $CONF_DIR / $DATA_DIR 失败"
 chown "$RUN_USER":"$RUN_USER" "$DATA_DIR" || die "chown $DATA_DIR 失败"
-echo "  服务用户 $RUN_USER (uid $(id -u "$RUN_USER"))，数据目录 $DATA_DIR"
+note "服务用户 $RUN_USER (uid $(id -u "$RUN_USER"))，数据目录 $DATA_DIR"
 
 # ---------------------------------------------------------------- 写配置 --
 log '写配置'
@@ -1064,7 +1447,7 @@ log '写配置'
 restore_prestart() {
   if [ -n "$BAK" ]; then
     cp -a "$BAK" "$CONF"
-    echo "已恢复原配置文件（服务未被重启，仍在跑原来的二进制和配置）"
+    note "已恢复原配置文件（服务未被重启，仍在跑原来的二进制和配置）"
   else
     rm -f "$CONF"
     [ "$USE_SYSTEMD" = "yes" ] && systemctl disable "$SERVICE" >/dev/null 2>&1 || true
@@ -1076,7 +1459,7 @@ BAK=''
 if [ -f "$CONF" ]; then
   BAK="$CONF.bak.$(date +%s)"
   cp -a "$CONF" "$BAK"
-  echo "已有配置，备份到 $BAK"
+  note "已有配置，备份到 $BAK"
 fi
 
 {
@@ -1162,7 +1545,7 @@ if command -v runuser >/dev/null 2>&1; then
 else
   READABLE='unknown'   # 没有 runuser 就不假装验证过
 fi
-echo "  配置 $CONF（$CONF_MODE $CONF_OWN，$READABLE）"
+ok "配置 $CONF（$CONF_MODE $CONF_OWN，$READABLE）"
 [ "$READABLE" = "UNREADABLE" ] && fail_prestart "服务用户 $RUN_USER 实际读不到 $CONF，即使权限看起来对也别继续"
 if [ -n "$BAK" ]; then
   # 备份同样含 secret，而 cp -a 会继承源文件（0644）的权限，一并收紧
@@ -1177,13 +1560,13 @@ log '安装二进制'
 mkdir -p "$BIN_DIR"
 NEW_SHA=$(sha256sum "$BIN_SRC" | cut -d' ' -f1)
 if [ -x "$BIN" ] && [ "$(sha256sum "$BIN" | cut -d' ' -f1)" = "$NEW_SHA" ]; then
-  echo "二进制未变化，跳过安装（SHA256 $NEW_SHA）"
+  ok "二进制未变化，跳过安装（SHA256 $NEW_SHA）"
 else
   # 先写临时名再 rename：直接覆写正在运行的可执行文件会 ETXTBSY
   install -m 0755 "$BIN_SRC" "$BIN.new" || fail_prestart "写入 $BIN.new 失败（目录不可写？磁盘满？）"
   mv -f "$BIN.new" "$BIN" || fail_prestart "移动到 $BIN 失败"
   [ -x "$BIN" ] || fail_prestart "$BIN 不存在或不可执行"
-  echo "已安装 $BIN（SHA256 $NEW_SHA）"
+  ok "已安装 $BIN（SHA256 $NEW_SHA）"
 fi
 "$BIN" --version || fail_prestart "二进制装上了但跑不起来（架构不对？本机 $(uname -m)）"
 
@@ -1195,7 +1578,7 @@ if [ "$USE_SYSTEMD" = "yes" ]; then
   if [ "$PORT" -lt 1024 ] 2>/dev/null; then
     CAP_LINES="CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE"
-    echo "端口 $PORT 是低位端口，已为服务加 CAP_NET_BIND_SERVICE"
+    note "端口 $PORT 是低位端口，已为服务加 CAP_NET_BIND_SERVICE"
   else
     CAP_LINES="CapabilityBoundingSet=
 AmbientCapabilities="
@@ -1231,7 +1614,7 @@ EOF
   mv -f "$UNIT.tmp" "$UNIT"
   systemctl daemon-reload
   systemctl enable "$SERVICE" >/dev/null 2>&1
-  echo "单元 $UNIT 已就绪并设为开机自启"
+  ok "单元 $UNIT 已就绪并设为开机自启"
 fi
 
 # ------------------------------------------------------------ 启动+回滚 --
@@ -1297,46 +1680,58 @@ fi
 if [ "$UP" = blind ]; then
   warn "本机没有 ss/netstat，端口监听无法确认；服务当前是起来的，怀疑没起来用 journalctl -u $SERVICE 或装上 iproute2 再看一眼"
 else
-  echo "监听正常（等 ${i}s）"
+  ok "监听正常（等 ${i}s）"
 fi
-
 # ---------------------------------------------------------------- 验证 --
 log '验证'
 if command -v openssl >/dev/null 2>&1; then
+  # 反向验证：真做不出 TLS 握手才说明 tls = false 真的生效了（无 TLS，也无 fake TLS 外观）
   if printf 'Q' | timeout 8 openssl s_client -connect 127.0.0.1:$PORT >/tmp/$SERVICE-tls.log 2>&1; then
     warn "TLS 握手竟然成功，说明 tls 没关掉，检查 $CONF 的 [general.modes]"
   else
-    echo 'OK：该端口上做不出 TLS 握手（符合无 TLS 要求）'
+    ok '该端口上做不出 TLS 握手（符合无 TLS 要求）'
   fi
 else
-  echo '提示：没有 openssl，跳过 TLS 反验（apt install openssl）'
+  note '提示：没有 openssl，跳过 TLS 反验（apt install openssl）'
 fi
 if [ "$API" = "yes" ]; then
-  echo -n '健康检查: '
-  curl -s --max-time 5 "http://127.0.0.1:$API_PORT/v1/health"; echo
+  HJ=$(curl -s --max-time 5 "http://127.0.0.1:$API_PORT/v1/health" || true)
+  HS=$(health_summary "$HJ")
+  case "$HS" in
+    ok:true*) ok "控制 API 健康检查 $HS" ;;
+    取不到*)  warn "控制 API 健康检查 $HS" ;;
+    *)        warn "控制 API 健康检查 $HS" ;;
+  esac
 fi
 
 install_helper
 
 log '接入信息（直接从写好的配置里读出来的，不是脚本里的变量）'
 show_info
+# 这一段刻意不用 端口/服务器/secret 作为行首标签（回归里「接入信息必须正好四行」是按
+# ^  (链接地址|服务器|端口|secret) 计数的，摘要里再冒出同样的行首就会把四行判成六行）。
+printf '\n  %s%s%s\n' "$C_D" "$RULE" "$C_0"
+printf '  模式：  %s（tls 恒为 false：既不做真 TLS，也不做 fake TLS 外观）\n' "$MODE"
+printf '  监听：  %s/tcp —— 云主机要在安全组放行同一个端口（本机没有 ufw/firewalld/iptables）\n' "$PORT"
+printf '  网页版：把上面的 tg://proxy 换成 https://t.me/proxy?\n'
+printf '  %s%s%s\n\n' "$C_D" "$RULE" "$C_0"
+printf '  日常就用这台机器上的 mtp：\n'
 cat <<EOF
-
-  模式:    $MODE（tls 恒为 false：既不做真 TLS，也不做 fake TLS 外观）
-  网页版:  把上面的 tg://proxy 换成 https://t.me/proxy?
-  防火墙: 本机没有 ufw/firewalld/iptables 的话，去云厂商安全组放行 $PORT/tcp
-
-  以后常用（快捷命令，装在这台机器上的）:
     mtp status            运行状态 + 接入信息
     mtp link              只看接入信息这四行
     mtp port 9443         改端口（secret 不变）
     mtp secret            换 secret（旧链接作废）
     mtp logs / mtp restart / mtp stop / mtp start
     mtp uninstall         卸载（默认全删，交互会问你一句）
-
-  改限速/配额/模式：重跑那一行安装命令并带对应参数（secret 会自动沿用）
-  手工兜底（万一 mtp 被删了）:
-    日志   journalctl -u $SERVICE -f
-    健康   curl -s http://127.0.0.1:$API_PORT/v1/health
-    卸载   systemctl disable --now $SERVICE && rm $UNIT && systemctl daemon-reload
 EOF
+printf '\n'
+printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
+printf '  改限速/配额/模式：重跑那一行安装命令并带对应参数（secret 会自动沿用）\n'
+printf '  手工兜底（万一 mtp 被删了）：\n'
+printf '    日志   journalctl -u %s -f\n' "$SERVICE"
+if [ "$API" = yes ]; then
+  printf '    健康   curl -s http://127.0.0.1:%s/v1/health\n' "$API_PORT"
+else
+  printf '    健康   本次没启用控制 API（想开就重跑安装命令带 --api-port 9091）\n'
+fi
+printf '    卸载   systemctl disable --now %s && rm %s && systemctl daemon-reload\n' "$SERVICE" "$UNIT"
