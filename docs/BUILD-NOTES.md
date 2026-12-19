@@ -434,3 +434,29 @@ bash pack-install.sh install-telemt.sh telemt-3.5.17-x86_64-linux-musl-static in
 ```
 
 按 `data_quota` 或 `down_bps` 去 grep，会得出"限制没生效"的假结论 —— 我自己就差点信了这个假结论，是断言的期望值恰好写成了正确键名才对不上的。**断言失败时先怀疑判据本身，再怀疑程序**：这一轮的 3 个"FAIL"里有两个属于此类（`grep -c` 数了 2 行而断言写死 1；服务日志里也打了一遍链接），只有第三个是脚本真坏了。
+
+## 推到 GitHub 这一轮：5 个坑
+
+发布本身也是一堆"看起来成功了"的假象，逐条记录（都当场修了）：
+
+| 症状 | 根因 | 教训 |
+|---|---|---|
+| 仓库公开了，但 README 里的下载地址还是 `OWNER/...` 占位；本地却显示改写成功 | 提交写成 `git commit -qam --amend --no-edit --reset-author`：`-qam` 里的 `-m` 把后面的 `--amend` 当成提交信息吞了，于是 `--reset-author` 报 `fatal: --reset-author can be used only with -C, -c or --amend`，**整条提交失败**，README 的改写留在工作区；脚本没检查这条命令的返回值，继续 push 了上一个提交 | `-m` 永远单独写、后面紧跟真正的消息文本；提交完立刻断言两件事：`git status --porcelain` 为空，且 `git show HEAD:<关键文件>` 里目标内容真的存在。"命令跑了 + 后面步骤成功了"不等于这条命令成功 |
+| 所有 JSON 取值全部返回空串，建仓后读不到 id，资产上传"成功"却无从判断 | `jget()` 写成 `python3 - "$key" <<'PY' ... PY`：heredoc 占掉了 stdin，`json.load(sys.stdin)` 解析的是**脚本自己的源码**，异常分支返回空串 | 用 heredoc 传脚本就不能再用 stdin 传数据。要么脚本走 `-c`（stdin 留给数据），要么数据走文件参数。写工具函数时先单测一条"取不到 vs 取到"，别让静默空值骗过后续判断 |
+| `GET /user` 返回 404，一度以为 token 无效 | 只有 `repo` scope 的 classic token 读不到用户资料类端点，GitHub 对越权的私有数据统一返 **404**（不是 403/401）。`GET /user/emails` 同理 | 判断 token 是否被识别，看 `x-ratelimit-limit`（未认证 60 / 个人 token 5000）和 `x-oauth-scopes`，再用一个故意改坏的 token 做对照（它在别处返 401）。登录名可以从 `/user/repos` 的 `owner.login` 推，不必依赖 `/user` |
+| 仓库 license 显示 `NOASSERTION`，明明放的是 MIT | `LICENSE` 在 MIT 正文中间插了一段中文许可范围限定。Licensee 做的是**全文匹配**，正文多一段就不认 | 要 GitHub 正确识别许可类型，`LICENSE` 就得是逐字标准文本；范围限定（"MIT 只覆盖本项目脚本，不含上游程序"）写进 README 的许可章节 |
+| 推送后立刻复验，读到旧内容：README 还是旧长度、license 还是 NOASSERTION、topics 只有一个 | GitHub 多个读路径有缓存/异步：`raw.githubusercontent.com` 有 CDN TTL，`/repos` 的 `license`、`topics` 由后台重算 | 权威判据只有三种：`git ls-remote`（协议层无缓存）、按**完整 SHA** 取 commit 对象（对象不可变）、`contents/<path>?ref=<sha>`。复验失败先分清是"没生效"还是"读到缓存" |
+
+顺带两条发布细节：
+
+- 上传 Release 资产要打到 `uploads.github.com`，不是 `api.github.com`；用 `curl --netrc-file` 时两个 `machine` 都要写，漏了就是静默 401
+- Release 正文里如果写了 SHA256，必须由 `sha256sum` 现场生成再拼进文件，不要手抄；发布后从 `releases/download/<tag>/<file>` 真下载一次，与源文件比对哈希（只看 API 报的 size 不能证明内容正确）
+
+### 发布后的复验清单（可复用）
+
+```bash
+git ls-remote https://github.com/OWNER/REPO.git refs/heads/main   # 与本地 HEAD 一致
+curl -s https://api.github.com/OWNER/REPO/commits/<完整SHA>        # 200 即对象已存在
+curl -s "https://api.github.com/OWNER/REPO/contents/README.md?ref=<完整SHA>"   # 内容按 ref 取，无缓存
+curl -sL https://github.com/OWNER/REPO/releases/download/<tag>/SHA256SUMS.txt | sha256sum -c -
+```
