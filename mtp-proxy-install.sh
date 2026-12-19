@@ -10,7 +10,8 @@
 #
 # 想装指定版本（不跟 latest）：
 #
-#   curl -fsSL .../releases/latest/download/mtp-proxy-install.sh | sudo TELEMT_TAG=v1.0.0 bash
+#   curl -fsSL .../releases/latest/download/mtp-proxy-install.sh | sudo env TELEMT_TAG=v1.0.2 bash
+#   （sudo 直接接 VAR=值 有时会被 env_reset 拦掉，用 sudo env 最稳）
 #
 # 它只做三件事：把 28MB 单文件安装器下到临时目录 → 用同一个 Release 的 SHA256SUMS.txt 校验
 # → 把标准输入接回终端后交给安装器。为什么要有这一层：直接 curl|bash 那 28MB 就没法校验，
@@ -66,7 +67,16 @@ fetch() { # fetch <url> <落盘路径>
   fi
 }
 
-url() { printf '%s/%s/download/%s' "$BASE" "$TAG" "$1"; }
+url() { # url <资产名> —— GitHub 这两条路径不通用，别当成一条
+  #   latest  ：releases/latest/download/<资产>
+  #   具体 tag：releases/download/<tag>/<资产>
+  # 之前一律拼成 latest 那种，TELEMT_TAG 钉版本其实一直 404（实测两种形式各返回 200/404）。
+  if [ "$TAG" = latest ]; then
+    printf '%s/latest/download/%s' "$BASE" "$1"
+  else
+    printf '%s/download/%s/%s' "$BASE" "$TAG" "$1"
+  fi
+}
 
 # 临时目录：优先 /tmp，放不下 28MB 就换 /var/tmp（有些机器 /tmp 是小的 tmpfs）
 if [ -n "${TELEMT_DIR:-}" ]; then

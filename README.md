@@ -58,6 +58,13 @@ curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/m
   | sudo bash -s -- --yes --port 443
 ```
 
+想钉住某个版本（不是 `latest`）—— 注意 `sudo` 后面用 `env`，直接 `sudo VAR=值` 可能被 `env_reset` 吃掉：
+
+```bash
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh \
+  | sudo env TELEMT_TAG=v1.0.2 bash -s -- --yes --port 443
+```
+
 想先看看参数再说（不下载任何东西就打印说明）：
 
 ```bash
