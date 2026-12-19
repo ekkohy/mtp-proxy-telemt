@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# 一行安装引导器（专为 curl ... | sudo bash 设计）：
+#
+#   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh | sudo bash
+#
+# 想改端口/限速，把参数从 -s -- 后面传进去（下面这些都可以任意组合，装完再改也行）：
+#
+#   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh \
+#     | sudo bash -s -- --port 20123 --down-mbps 30 --max-ips 5
+#
+# 想装指定版本（不跟 latest）：
+#
+#   curl -fsSL .../releases/latest/download/install.sh | sudo TELEMT_TAG=v1.0.0 bash
+#
+# 它只做三件事：把 28MB 单文件安装器下到临时目录 → 用同一个 Release 的 SHA256SUMS.txt 校验
+# → 把标准输入接回终端后交给安装器。为什么要有这一层：直接 curl|bash 那 28MB 就没法校验，
+# 而"先下载再手动校验再执行"又变成三步。这一层把校验内置进一行命令里。
+#
+# 校验的实际含义要看清：它挡的是下载截断、CDN 返回半截文件、资产与清单不一致；
+# 挡不住能同时替换 .sh 和 SHA256SUMS.txt 的攻击者（那种情况下传输层的 TLS 才是唯一凭据）。
+# 要更强的保证，把安装器打印的 SHA256 与 Release 页面上显示的那个对照一次。
+set -euo pipefail
+
+REPO=${TELEMT_REPO:-ekkohy/mtp-proxy-telemt}
+BASE=${TELEMT_BASE:-https://github.com/$REPO/releases}   # 内网镜像/离线场景可整体换成 file:/// 或 http://内网/
+TAG=${TELEMT_TAG:-latest}
+ASSET=${TELEMT_ASSET:-install-telemt-bundled.sh}
+SUMS=SHA256SUMS.txt
+
+# --help 不该为了看说明先下载 28MB，直接短路
+for _a in "$@"; do
+  case "$_a" in
+    --help|-h)
+      echo '本脚本是一行安装引导器：下载单文件安装器、校验 SHA256，然后交给它。'
+      echo '全部安装参数见 README 的「安装器的全部选项」；想看来自主安装器的完整 --help，'
+      echo '可以先只下载它：curl -fsSL <发布地址>/install-telemt-bundled.sh -o i.sh && bash i.sh --help'
+      echo '常用：--port <端口> --api-port <端口|0> --mode secure|secure+classic|classic'
+      echo '      --public-host <地址> --down-mbps N --up-mbps N --max-conns N --max-ips N'
+      echo '      --quota-gb N --quota-period monthly|weekly|daily|none --no-limits --new-secret'
+      echo '      --yes 非交互   --dry-run 只看摘要不落盘'
+      exit 0 ;;
+  esac
+done
+
+note() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+die()  { printf '\033[31m错误：%s\033[0m\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die '需要 root。这样用：curl -fsSL <地址> | sudo bash'
+[ -f "$0" ] || note '以管道方式运行（脚本自身不作为文件存在），参数请写在 bash -s -- 之后'
+
+case $(uname -m) in
+  x86_64) : ;;
+  *) die "$(uname -m) 上没有对应的发布产物；发布的二进制只针对 x86_64，其他架构请按 docs/BUILD-NOTES.md 自行编译" ;;
+esac
+
+fetch() { # fetch <url> <落盘路径>
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$2" "$1"
+  else
+    die '这台机器上既没有 curl 也没有 wget，无法自动下载'
+  fi
+}
+
+url() { printf '%s/%s/download/%s' "$BASE" "$TAG" "$1"; }
+
+# 临时目录：优先 /tmp，放不下 28MB 就换 /var/tmp（有些机器 /tmp 是小的 tmpfs）
+if [ -n "${TELEMT_DIR:-}" ]; then
+  DL=$TELEMT_DIR; KEEP=yes
+else
+  TMPBASE=/tmp
+  free_kb=$(df -kP /tmp 2>/dev/null | awk 'NR==2{print $4}')
+  [ -n "$free_kb" ] && [ "$free_kb" -lt 70000 ] && TMPBASE=/var/tmp
+  DL=$(mktemp -d "$TMPBASE/telemt-bootstrap.XXXXXX") || die '创建临时目录失败'
+  KEEP=no
+fi
+cleanup() { [ "$KEEP" = no ] && rm -rf "$DL" || true; }
+trap cleanup EXIT
+mkdir -p "$DL"
+
+note "下载 $ASSET（约 28MB，内含静态编译的 telemt）"
+fetch "$(url "$ASSET")" "$DL/$ASSET" || die "下载失败：$(url "$ASSET")"
+fetch "$(url "$SUMS")" "$DL/$SUMS" \
+  || die "下载校验清单失败：$(url "$SUMS")。宁可不装，也不跑一个没校验过的 28MB 脚本"
+
+want=$(awk -v f="$ASSET" '$2 == f || $2 == "./" f { print $1; exit }' "$DL/$SUMS")
+[ -n "$want" ] || die "$SUMS 里没有 $ASSET 的条目（资产与清单不一致，先修仓库再装）"
+have=$(sha256sum "$DL/$ASSET" | awk '{print $1}')
+if [ "$want" != "$have" ]; then
+  printf 'SHA256 不匹配\n  清单期望 %s\n  实际得到 %s\n' "$want" "$have" >&2
+  die '多半是下载不完整（28MB 中断）或 Release 里的资产与清单对不上。重跑一次；反复如此就到 Release 页面人工对照'
+fi
+note "SHA256 校验通过：$have"
+echo "    文件大小 $(stat -c%s "$DL/$ASSET") 字节，暂存于 $DL"
+
+note '交给安装器（下面就是安装器自己的输出与提问）'
+# 关键一步：curl|bash 时标准输入是管道，安装器提问会直接读到 EOF。只要终端还在，
+# 就把安装器的 stdin 接回 /dev/tty，引导式提问照常可用；真没终端才退回全自动默认值。
+# 取返回码要写 `|| rc=$?`：本脚本开了 set -e，直接 `bash ...; rc=$?` 会在安装器非零退出时
+# 先被 set -e 打死，永远走不到赋值那一行。
+rc=0
+if [ -e /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
+  bash "$DL/$ASSET" "$@" </dev/tty || rc=$?
+else
+  echo '    检测不到终端（无 /dev/tty），改用 --yes：全部取默认值 + 你显式给出的参数'
+  bash "$DL/$ASSET" --yes "$@" || rc=$?
+fi
+cleanup
+trap - EXIT
+exit "$rc"

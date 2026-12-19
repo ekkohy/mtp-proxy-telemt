@@ -460,3 +460,47 @@ curl -s https://api.github.com/OWNER/REPO/commits/<完整SHA>        # 200 即�
 curl -s "https://api.github.com/OWNER/REPO/contents/README.md?ref=<完整SHA>"   # 内容按 ref 取，无缓存
 curl -sL https://github.com/OWNER/REPO/releases/download/<tag>/SHA256SUMS.txt | sha256sum -c -
 ```
+
+## 一行安装与任意端口这一轮：4 个坑（v1.0.1）
+
+发布之后用户提了两点：「不还是一步一步？我要一键」「端口是不是被固定成 8443 了」。第二点是误读 —— 端口一直是参数（`--port`、`--api-port`），交互式还会问；但快速开始写成了 `wget` + `sudo bash` 两条命令，默认值又处处显示 8443，读起来就像固定值。**文档呈现方式造成的误解也是 bug**，光回答"你没用对"没有意义。
+
+### 坑 1：`curl | bash` 那 28MB 没法校验
+
+一行安装最诱人的写法是 `curl -fsSL <单文件安装器> | sudo bash`，但单文件安装器把二进制 base64 附在自己尾部 —— 管道执行时脚本不作为文件存在，尾部负载**无从校验**。所以新增一层 `install.sh`（Release 资产同名）：下到临时目录 → 用同 Release 的 `SHA256SUMS.txt` 比对 → 交给安装器。
+
+这层要写对几个细节，每个都是踩出来的：
+
+- **stdin 要接回 `/dev/tty`**。`curl | bash` 时 stdin 是管道，安装器的 `read` 立刻 EOF。判据是 `[ -e /dev/tty ] && ( : </dev/tty )`，能开就把安装器 stdin 接到它，引导式提问照常；真没终端才自动加 `--yes`。
+- **`set -e` 下取不到退出码**。`bash installer; rc=$?` 在安装器非零退出时脚本已经死了，`rc` 永远拿不到值，必须写 `bash installer || rc=$?`。
+- **不能用 `exec bash ...`**。`exec` 会替换进程，EXIT trap 不触发，28MB 临时文件留在 `/tmp`。改成普通调用 + `cleanup`。
+- **`--help` 不该先下载 28MB**。在引导器里短路掉。
+- **`/tmp` 可能放不下**。小机器上 `/tmp` 是几百 MB 的 tmpfs，加一次 28MB + 解包；剩余空间不足 70MB 就改用 `/var/tmp`。
+
+顺带把校验的**实际含义**写进 README：这一层挡得住下载截断（28MB 下载中断是最常遇到的）、CDN 半截文件、资产与清单不一致；挡不住能同时替换 `.sh` 与 `SHA256SUMS.txt` 的攻击者 —— 那种情况下唯一凭据是 TLS，脚本无法自证。不写清这句，README 上的"已校验"就给了超出它能力的安心感。
+
+### 坑 2：真 bug —— 重配置一定会换掉 secret
+
+测"换个端口重跑"时发现：端口改了，secret 也换了。原因很直白 —— `SECRET=auto` 这条路径**从来不看已有配置**，每次都重新随机。也就是说"我改个端口"会静默作废所有已接入客户端的链接，而用户根本不会预期这件事。
+
+修法：默认沿用。从旧配置的 `[access.users]` 表里用 awk 抠出那个 32 位十六进制值继续用；要换得显式 `--new-secret`，并且会打印"所有已接入客户端的链接都会失效"。awk 里限定表段的作用是把"从配置里抠凭据"约束成"从那张已知的表里抠"，不把任意上下文变成凭据来源。
+
+这个 bug 之前没暴露，是因为上一轮回归只测了"同端口重配置"，看的是 `NRestarts` 和配置一致性，没断言 secret 不变。**回归要断言"不该变的东西没变"，只断言"应该生效的生效了"会漏掉这一类。**
+
+### 坑 3：测试脚本自己把日志吞了
+
+第一轮验收 8 个 FAIL，其中 5 个是测试脚本的错：`strip-ansi.sh` 只接受**文件参数**，我当 stdin 过滤器用了（`... | bash strip-ansi.sh > log`），于是 `/tmp/b1.log` 是空文件，所有 `grep -q` 全 FAIL。`script` 造 pty 的输出还带 ANSI 与 CR，要 `sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r/\n/g'` 清洗。
+
+区分得清楚：那 5 个是**断言失效**（假失败），另外 3 个是**真失败**（secret 变了）。全绿和全红一样会掩盖问题，逐条看失败原因才有意义。
+
+### 坑 4：改了安装器却拿旧的 bundled 去测
+
+第二轮 T3 仍失败，因为 `$DIST/install-telemt-bundled.sh` 内嵌的正文还是打补丁之前的 `install-telemt.sh` —— 补丁只改在仓库里。**bundled 是产物，改完源脚本必须先 `pack-install.sh` 重打包**，否则测的是过期代码。重打包后 73/73 全绿（含 SHA256 校验拦截、临时目录清理、443 低位端口、`--api-port 0`、secret 沿用与 `--new-secret` 两个方向）。
+
+### 端口这块现在验证到什么程度
+
+- 安装时任意端口：配置、`ss` 监听、接入链接 `port=` 三处一致
+- 同一实例重跑换端口：新端口进入监听、旧端口立即释放、`NRestarts=0`、secret 与链接不变
+- `--port 443`：单元按需写入 `CAP_NET_BIND_SERVICE` + `AmbientCapabilities=`，服务仍以非 root 运行并能监听 443；对照高位端口的单元**不含**这两行，说明是条件加的，不是一律赋权
+- `--api-port 0`：控制 API 不再监听，配置里也不残留旧的 `127.0.0.1:<port>`
+- 每个端口的 TLS 反验都要做（发 `Q` 应 `unexpected eof while reading`），换端口不等于换协议

@@ -13,6 +13,7 @@
 #
 #  常用选项：--port --listen --mode --user --secret --public-host --max-conns --max-ips
 #            --quota-gb --quota-period --up-mbps --down-mbps --no-limits --api-port --no-api
+#            --new-secret
 #            --service --run-user --prefix --no-systemd --binary --dry-run --yes
 #            （完整说明见仓库 README 的「安装器的全部选项」）
 # ============================================================================
@@ -27,6 +28,7 @@ LISTEN_IP=0.0.0.0
 MODE=secure            # secure | secure+classic | classic
 USERNAME=me
 SECRET=auto
+NEW_SECRET=no
 PUBLIC_HOST=auto
 WITH_LIMITS=yes
 MAX_CONNS=8
@@ -61,6 +63,7 @@ while [ $# -gt 0 ]; do
     --user)        USERNAME=${2:?}; shift ;;
     --run-user)    RUN_USER=${2:?}; shift ;;
     --secret)      SECRET=${2:?}; shift ;;
+    --new-secret)  NEW_SECRET=yes; SECRET=auto; shift ;;
     --public-host) PUBLIC_HOST=${2:?}; shift ;;
     --max-conns)   MAX_CONNS=${2:?}; shift ;;
     --max-ips)     MAX_IPS=${2:?}; shift ;;
@@ -205,6 +208,24 @@ ask LISTEN_IP  '绑定地址'            "$LISTEN_IP"
 ask MODE       '模式 secure | secure+classic | classic' "$MODE" '^(secure|secure\+classic|classic)$'
 ask USERNAME   '用户名（仅用于管理）' "$USERNAME" '^[A-Za-z0-9_-]{1,32}$'
 
+# 重配置时默认沿用已有配置里的 secret。secret 就是访问凭据，客户端里存的就是它：
+# 换端口、改限速本来不该让已接入的客户端失效，所以只要没明确要新的，就从旧配置的
+# [access.users] 表里把值抠出来接着用。要换用 --new-secret 或直接 --secret。
+OLD_SECRET=''
+if [ -f "$CONF" ]; then
+  OLD_SECRET=$(awk '
+    /^[[:space:]]*\[/ { in_u = ($0 ~ /^[[:space:]]*\[access\.users\][[:space:]]*$/); next }
+    in_u && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"[0-9a-f]{32}"[[:space:]]*$/ {
+      if (match($0, /[0-9a-f]{32}/)) { print substr($0, RSTART, RLENGTH); exit }
+    }' "$CONF" 2>/dev/null || true)
+fi
+if [ "$NEW_SECRET" = no ] && [ "$SECRET" = auto ] && [ -n "$OLD_SECRET" ]; then
+  SECRET=$OLD_SECRET
+  warn '检测到已有配置，本次沿用其中的 secret：改端口/限速不会让已接入的客户端失效。要换新的用 --new-secret，或直接 --secret <32位十六进制>'
+fi
+if [ "$NEW_SECRET" = yes ] && [ -n "$OLD_SECRET" ]; then
+  warn '按 --new-secret 生成新 secret：所有已接入客户端的链接都会失效，需要重新导入'
+fi
 if [ "$SECRET" = "auto" ]; then
   yn  ASK_SECRET '自己输入 secret？（选 no 则随机生成）' no
   if [ "${ASK_SECRET:-no}" = "yes" ]; then
@@ -569,6 +590,7 @@ cat <<EOF
 
   防火墙: 本机没有 ufw/firewalld/iptables 的话，去云厂商安全组放行 $PORT/tcp
 
+  改端口/限速/模式：重跑同一条命令（换 --port 等参数即可，secret 会自动沿用）
   日志:   journalctl -u $SERVICE -f
   健康:   curl -s http://127.0.0.1:$API_PORT/v1/health
   卸载:   systemctl disable --now $SERVICE && rm $UNIT && systemctl daemon-reload

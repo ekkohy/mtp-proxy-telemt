@@ -15,6 +15,7 @@
 - [怎么确认「真的没有 TLS」和「真的在转发」](#怎么确认真的没有-tls和真的在转发)
 - [使用限制](#使用限制)
 - [从源码构建](#从源码构建)
+- [发布物校验值](#发布物校验值)
 - [排障速查](#排障速查)
 - [实测到什么程度 / 没测什么](#实测到什么程度--没测什么)
 - [目录结构](#目录结构)
@@ -38,27 +39,43 @@ MTProxy 生态里绝大多数现成方案默认带 fake TLS：代理端口对外
 目标机是 x86_64 Linux（任何发行版，不需要 glibc/musl 运行库、不需要 zlib）。
 
 ```bash
-# 1. 取回单文件安装器（自带静态二进制，约 28MB）
-#    从 Releases 下载，或从源码构建产物
-wget https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install-telemt-bundled.sh
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh | sudo bash
+```
 
-# 2. 跑它（需要 root）
+一条命令，不需要 cd、不需要预先下载、不需要手工校验：引导器负责取回单文件安装器（约 28MB，内含静态编译好的 telemt）、用同一个 Release 的 `SHA256SUMS.txt` 校验，再交给它。然后一路回车即可 —— 中括号里是默认值，直接回车就用默认值，结束后打印出可以直接用的 `tg://proxy?...` 链接。
+
+端口不用问，用 `--port` 直接带；下面这些参数可以任意组合，而且**装完之后想换端口，重跑同一条命令换个数字就行，客户端链接不会失效**（secret 会自动沿用）：
+
+```bash
+# 非交互 + 自定义端口 + 限制（适合批量、CI、Ansible）
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh \
+  | sudo bash -s -- --yes --port 20123 --mode secure --public-host proxy.example.com \
+                    --quota-gb 200 --max-ips 5 --down-mbps 30
+
+# 端口换成 443 也行：安装器会自动给 systemd 单元加 CAP_NET_BIND_SERVICE，
+# 服务仍以非 root 身份运行，不需要以 root 启动
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh \
+  | sudo bash -s -- --yes --port 443
+```
+
+想先看看参数再说（不下载任何东西就打印说明）：
+
+```bash
+curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install.sh | sudo bash -s -- --help
+```
+
+想分两步、先落地再核对（下载与执行之间隔一会儿时建议这样）：
+
+```bash
+wget https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/install-telemt-bundled.sh
+sha256sum install-telemt-bundled.sh          # 与下面「发布物校验值」对照
 sudo bash install-telemt-bundled.sh
 ```
 
-然后一路回车即可 —— 中括号里是默认值，直接回车就用默认值。结束后它会打印出你可以直接用的 `tg://proxy?...` 链接。
-
-想非交互（批量、CI、Ansible）：
+不想用打包版（从 [Releases](../../releases) 拿裸二进制，或自己编译）：
 
 ```bash
-sudo bash install-telemt-bundled.sh --yes --port 9443 --mode secure \
-     --public-host proxy.example.com --quota-gb 200 --max-ips 5 --down-mbps 30
-```
-
-不想用打包版（自己从 [Releases](../../releases) 拿裸二进制，或自己编译）：
-
-```bash
-# install-telemt.sh 会在自己所在目录找 telemt-*-x86_64-linux-musl-static
+# install-telemt.sh 优先用 --binary 指定的，其次用内置负载，最后在同目录找
 cp install/install-telemt.sh telemt-3.5.17-x86_64-linux-musl-static /tmp/
 sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-static
 ```
@@ -69,12 +86,13 @@ sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-s
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--port` | `8443` | 监听端口。<1024 时会自动给单元加 `CAP_NET_BIND_SERVICE` |
+| `--port` | `8443` | 监听端口，任意端口都可以。<1024 时会自动给单元加 `CAP_NET_BIND_SERVICE`（服务仍以非 root 运行）。重跑安装器换端口时 secret 自动沿用，已接入的客户端不受影响 |
 | `--listen` | `0.0.0.0` | 绑定地址 |
 | `--mode` | `secure` | `secure` / `secure+classic` / `classic`，三档都保持 `tls = false` |
 | `--user` | `me` | 配置里的用户名（TOML 中的键，仅用于管理，不出现在接入链接里） |
 | `--run-user` | = `--service` | 运行服务的系统账号，不存在则新建。默认与服务同名，这样多个实例不会共用账号、互相读得到对方的 secret |
 | `--secret` | 随机 | 32 位十六进制。裸 secret；`secure` 模式对外用的链接自动带 `dd` 前缀 |
+| `--new-secret` | — | 换一个新 secret。默认行为是**沿用已有配置里的 secret**（重配置只为改端口/限速时不该让客户端链接失效），要主动换才用这个 |
 | `--public-host` | 自动探测 | 客户端要连的地址（IP 或域名）。自动探测顺序：本机路由源地址 → `ifconfig.me` → `hostname -I` |
 | `--max-conns` | `8` | 单用户并发 TCP 上限 |
 | `--max-ips` | `3` | 同一 secret 允许的不同来源 IP 数 |
@@ -88,6 +106,14 @@ sudo bash /tmp/install-telemt.sh --binary /tmp/telemt-3.5.17-x86_64-linux-musl-s
 | `--binary` | 自动定位 | 指定静态二进制；优先级高于内置负载与同目录查找 |
 | `--dry-run` | — | 走到"将写入的配置"摘要就停，不落盘、不装 unit |
 | `--yes` | — | 非交互。标准输入不是终端时会自动切到这个模式，避免 SSH 管道执行卡死 |
+
+### 一行安装（`install.sh`）为什么还要多一层
+
+`curl ... | sudo bash` 直接管道执行时，脚本自身不作为文件存在，那 28MB 负载就**没有任何东西可以校验**。多出来的这一层只做三件事：下到临时目录 → 用同一 Release 的 `SHA256SUMS.txt` 比对 SHA256 → 把标准输入接回 `/dev/tty`（否则引导式提问会读到 EOF 卡住）后交给安装器，退出码原样传回，临时目录无论成功失败都清掉。
+
+要说清这一层保证什么、不保证什么：它挡得住下载截断（28MB 中断是最常见的）、CDN 返回半截文件、Release 里资产与清单不一致；**挡不住能同时替换 `.sh` 和 `SHA256SUMS.txt` 的攻击者** —— 那种情况下唯一的凭据是传输层 TLS。想要更强的保证，就分两步下载，把安装器打印的 SHA256 与 Release 页面上人工显示的值对一次。
+
+它自己也带 `--help` 短路：`--help` 不会先下载 28MB。
 
 失败时它会**自动回滚配置**：有旧配置就还原并重启旧配置；全新安装失败则删掉新配置并 `disable` 服务，不留一个一直重启失败的单元在那儿刷日志。
 
@@ -123,7 +149,9 @@ secret 形式与模式对应：
 
 ### 1. 为什么默认端口是 8443 而不是 443
 
-既然不做 fake TLS，端口上跑的就是**非 TLS 的高熵流量**。把它放在 443 反而是一个强异常：被动观测者只需发现"443 端口上做的不是 TLS 握手"就能定性。放在 8443 这种高位端口，异常性低得多。要换端口用 `--port`。
+既然不做 fake TLS，端口上跑的就是**非 TLS 的高熵流量**。把它放在 443 反而是一个强异常：被动观测者只需发现"443 端口上做的不是 TLS 握手"就能定性。放在 8443 这种高位端口，异常性低得多。端口是任意可改的：`--port` 给什么就用什么，`--api-port` 同理（`0` 关闭控制 API）。换到 443 以下也可以，安装器会给 systemd 单元写 `CAP_NET_BIND_SERVICE` + `AmbientCapabilities=`，服务依旧以非 root 身份运行；实测 443 能监听、`NRestarts=0`，而高位端口的那个单元不含这两行（说明是按需加的，不是一律赋权）。
+
+换端口不用卸载重装：重跑同一条安装命令换数字即可，secret 自动沿用（要换 secret 明确用 `--new-secret`），端口改完旧的立刻释放、新的进入监听，接入链接里的 `port=` 同步更新。
 
 ### 2. `tls = false` 还不够，另外两项也要关
 
@@ -272,6 +300,18 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 已验证的可复现性：同一 commit 删掉 target 全量重编，产物 SHA256 逐字节相同。
 
+## 发布物校验值
+
+对应 Release `v1.0.1`（`latest`）。Release 里同时提供 `SHA256SUMS.txt`，用 `sha256sum -c` 更省事；这里的表是为了让人一眼看出「一行安装脚本」和「单文件安装器」是两个不同的东西，别拿错哈希。
+
+| 资产 | SHA256 | 字节 |
+|---|---|---|
+| `install.sh`（一行安装引导器） | `6e73e478c917f47c2bae6a4317ec8652823ab10ed5795424760ed0d47f352480` | 5,536 |
+| `install-telemt-bundled.sh`（单文件安装器） | `2d54a9e65b7d2ead408bd301ae4573d5b8e8a54d6e85843794e146df5e5f3489` | 29,123,781 |
+| `telemt-3.5.17-x86_64-linux-musl-static`（裸二进制） | `dc2516f105001b6e0b967e506c70356ecebba6ee9eb688b5342be80d3aeee60d` | 20,994,128 |
+
+校验值随每次发布重算。若你手上的文件哈希与这张表不符，先确认自己下载的是哪个 Release：`latest` 会指向最新版，而旧版本的文件仍可通过 `releases/download/v1.0.0/...` 取到，两者哈希不同。
+
 ## 排障速查
 
 | 现象 | 原因与处理 |
@@ -303,12 +343,17 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 - `check-config.sh` 的正反两向：正常配置返回 0 且不误报；坏配置返回 1 并逐条指出幽灵用户、缺正配额、`tls = true`、world 可读、重复表头
 - 单文件安装器经 Windows ↔ Linux 传输后，内置负载解出 SHA256 与源二进制一致
 - 构建可复现（同 commit 重编产物逐字节相同）
+- **一行安装**：`curl -fsSL ... | sudo bash` 在真 pty 下跑通（提问仍接回终端，引导式流程不破），SHA256 校验实际生效 —— 把资产截断 1000 字节后引导器非零退出**且不进安装器**，清单里改了资产名会明确报不一致，失败路径同样不留临时目录
+- **任意端口**：安装时自定义端口（配置、监听、接入链接三处一致）；同一实例重跑换端口后旧端口立即释放；`--api-port 0` 关控制 API；`--port 443` 低位端口按需加 `CAP_NET_BIND_SERVICE` 且服务非 root 运行
+- **重配置不换 secret**：换端口重跑后配置里的 secret 与接入链接逐字节不变；`--new-secret` 才换，且明确警告旧链接失效
 
 **未实测**：
 
 - 限制项的**实际拦截动作** —— 触发 `max_unique_ips` 需要 4 个不同来源 IP，触发 `max_tcp_conns` 需要 8 个合法 MTProto 会话，测试环境造不出。已验证到的是配置被正确解析、值出现在 API 回报里（限速与配额在顶层字段，并发与来源 IP 数在 `limits.effective` 且 `origin:user_override`）、服务正常承载既有会话
 - 配额累计是否真的在执行 —— `/v1/users` 只暴露配额上限，读不到已用量
 - `classic` 单独模式、真实公网 IP 下的长期表现、高并发下的性能边界
+- 一行安装引导器在**只有 wget 没有 curl** 的机器上（代码有 wget 分支，但没在摘掉 curl 的环境里验证过）
+- 引导器对 Release 里 `install.sh` 自身的完整性保护：那一层是 `curl | bash` 的信任起点，只能靠 TLS 与仓库权限，脚本无法自证
 
 详见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) —— 那是一份完整的工作记录，包括走过的弯路和被推翻的结论。
 
@@ -316,6 +361,7 @@ REF=v3.5.17 sudo bash build-telemt.sh          # 或锁定 release tag，便于�
 
 ```
 build/build-telemt.sh        构建静态二进制（含静态性三重验证）
+install.sh                   一行安装引导器（下载 + SHA256 校验 + 交回终端）
 install/install-telemt.sh    引导式安装器（交互 / 非交互）
 install/pack-install.sh      把二进制塞进安装器，产出单文件版
 install/deploy-telemt.sh     对已有实例做重部署的窄路径
