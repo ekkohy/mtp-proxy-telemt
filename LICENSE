@@ -12,11 +12,6 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-作为本许可覆盖的 "Software"，指的是本仓库中由本项目作者编写的构建脚本、安装脚本、
-运维脚本、systemd 单元、配置模板与文档。**不包括** 上游 Telemt 程序本体及其源码、
-也不包括由上游代码编译得到的二进制产物 —— 那部分受 TELEMT Public License 约束，
-全文见 `docs/UPSTREAM-LICENSE.md`，归属与合规说明见该文件与 README 的「许可与归属」。
-
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE

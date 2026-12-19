@@ -331,7 +331,7 @@ LICENSE                      本项目脚本与文档（MIT）
 
 ## 许可与归属
 
-- **本项目**（脚本、配置模板、文档）：[MIT](LICENSE)
+- **本项目**（本仓库里由本项目作者编写的脚本、配置模板、systemd 单元、文档）：[MIT](LICENSE)。`LICENSE` 保留标准 MIT 全文以便 GitHub 正确识别许可类型，许可范围以本条目为准 —— **不含**上游程序及由它编译出的二进制（那部分受 TELEMT Public License 约束）
 - **上游 telemt**（程序本体、由它编译出的二进制）：[TELEMT Public License v3.3](docs/UPSTREAM-LICENSE.md)，原文转录见该文件。上游仓库 <https://github.com/telemt/telemt>，本项目使用的源码版本为 tag `3.5.17`（`dac7aee`），**未修改任何上游代码**
 - Releases 里的二进制是上述未修改源码的编译产物，其 SHA256 与构建方法一并公开，便于你复现验证
 - 本仓库与本项目名称不表示、也不暗示 Telemt 官方来源或背书
