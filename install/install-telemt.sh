@@ -221,8 +221,13 @@ locate_binary() {
 check_binary() {
   head -c 4 "$BIN_SRC" | grep -qa 'ELF' || die "$BIN_SRC 不是 ELF 文件（拿成 Windows 的 .exe 了？）"
   if command -v readelf >/dev/null 2>&1; then
-    if readelf -d "$BIN_SRC" 2>/dev/null | grep -q NEEDED; then
-      die "这个产物有动态依赖，不是静态单文件，换掉它：$(readelf -d "$BIN_SRC" | grep NEEDED | head -3 | tr '\n' ' ')"
+    # 先把 NEEDED 行收进变量再判，不写 `readelf -d | grep -q NEEDED`：grep -q 一命中就关管道，
+    # readelf 还在往下写就吃 SIGPIPE 退 141，而本脚本开着 pipefail —— 整条流水线被判成失败，
+    # 于是「明明有动态依赖」却报「静态性 OK」，一个跑不起来的产物会被放行装上服务。
+    local needed
+    needed=$(readelf -d "$BIN_SRC" 2>/dev/null | grep NEEDED || true)
+    if [ -n "$needed" ]; then
+      die "这个产物有动态依赖，不是静态单文件，换掉它：$(head -3 <<<"$needed" | tr '\n' ' ')"
     fi
     echo "静态性 OK：readelf -d 里没有 NEEDED"
   else
@@ -300,13 +305,22 @@ port_listening() {  # port_listening <端口> [探测地址]
   # 为什么要分 1 和 3：Alpine 之类的精简系统默认不带 iproute2，而 telemt 启动时会先自行
   # 探测各 DC 的连通性，过一会儿才 bind 端口是可能的。要是把「查不到」当成「没在听」，
   # 一次正常安装就会被误判成启动超时并回滚。说不准时调用方要么继续等，要么改看服务状态。
-  local p=$1 addr=${2:-127.0.0.1}
+  local p=$1 addr=${2:-127.0.0.1} out
+  # 每一档都先把命令输出收进变量再匹配，绝不写 `ss … | grep -q …`：grep -q 命中就关管道，
+  # 生产端还在写就吃 SIGPIPE 退 141，本脚本又开着 pipefail —— 结果是「明明匹配上了，
+  # 整条流水线却被判失败」。netstat -tln 会把整机监听列一遍（几十行很常见），命中行排在
+  # 前面时最容易踩到：在听被说成「确定没在听」，一次正常安装就会被误判成启动超时并回滚。
+  # 实测（把 netstat 换成先吐命中行、停一下再吐 300 行的假货）：管道写法三次全错。
   if cmd_have ss; then
-    if ss -Htln "( sport = :$p )" 2>/dev/null | grep -q ":$p "; then return 0; fi
+    out=$(ss -Htln "( sport = :$p )" 2>/dev/null || true)
+    case $out in *":$p "*) return 0 ;; esac
     return 1
   fi
   if cmd_have netstat; then
-    if netstat -tln 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then return 0; fi
+    out=$(netstat -tln 2>/dev/null || true)
+    # netstat 一句都没吐：不能算「查过、确实没在听」，按说不准处理
+    [ -n "$out" ] || return 3
+    grep -qE "[:.]$p[[:space:]]" <<<"$out" && return 0
     return 1
   fi
   # 只剩「真连一次」这一招：连上一定是在听；连不上却什么都说明不了 ——
@@ -316,11 +330,13 @@ port_listening() {  # port_listening <端口> [探测地址]
 }
 
 port_owner_is_self() {  # 这个端口是不是本次这个实例自己在听（重新配置时要放行）
-  local p=$1 pid
+  local p=$1 pid out
   pid=$(systemctl show "$SERVICE" -p MainPID --value 2>/dev/null)
   [ -n "$pid" ] && [ "$pid" != "0" ] || return 1
   if cmd_have ss; then
-    ss -Htlnp "( sport = :$p )" 2>/dev/null | grep -q "pid=$pid," && return 0
+    # 同 port_listening：先收进变量再匹配，避开 `… | grep -q` 在 pipefail 下的 SIGPIPE 误判
+    out=$(ss -Htlnp "( sport = :$p )" 2>/dev/null || true)
+    case $out in *"pid=$pid,"*) return 0 ;; esac
     return 1
   fi
   # 没有 ss 就认不出属主。但这个端口是本实例配置里的端口，而本实例正好 active，
@@ -694,10 +710,24 @@ case "$cmd" in
     if [ -n "$port" ]; then
       # 与安装器同款三档探测：ss → netstat → 真连一次 TCP。Alpine 等精简系统默认没有
       # iproute2，这时要说「未知」，不能把检测不了显示成「没在听」
+      # 与安装器同款三档探测：ss → netstat → 真连一次 TCP。Alpine 等精简系统默认没有
+      # iproute2，这时要说「未知」，不能把检测不了显示成「没在听」
+      # 匹配一律先收进变量再做：`ss … | grep -q` 里 grep 命中就关管道，生产端吃 SIGPIPE 退 141，
+      # 本命令开头开了 pipefail，会把「匹配成功」判成失败 —— 在听被显示成「监听: 否」
+      # （这里在 case 分支里，不在函数里，所以不能用 local）
+      out=''
       if command -v ss >/dev/null 2>&1; then
-        if ss -Htln "( sport = :$port )" 2>/dev/null | grep -q ":$port "; then lst=是; else lst=否; fi
+        out=$(ss -Htln "( sport = :$port )" 2>/dev/null || true)
+        case $out in *":$port "*) lst=是 ;; *) lst=否 ;; esac
       elif command -v netstat >/dev/null 2>&1; then
-        if netstat -tln 2>/dev/null | grep -qE "[:.]$port[[:space:]]"; then lst=是; else lst=否; fi
+        out=$(netstat -tln 2>/dev/null || true)
+        if [ -z "$out" ]; then
+          lst='未知（netstat 没有吐出任何内容）'
+        elif grep -qE "[:.]$port[[:space:]]" <<<"$out"; then
+          lst=是
+        else
+          lst=否
+        fi
       elif timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
         lst=是
       else
