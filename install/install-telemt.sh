@@ -2,7 +2,7 @@
 # ============================================================================
 #  telemt 引导式安装脚本 —— 无 TLS 模式（Secure / Classic 混淆）
 #
-#  交互模式（直接跑，先弹菜单：安装 / 卸载 / 改端口 / 改 secret / 看接入信息）:
+#  交互模式（直接跑，先弹菜单：安装 / 卸载 / 改端口 / 改 secret / 看接入信息 / 自检）:
 #      sudo bash install-telemt.sh
 #  非交互（给了 --yes 或 stdin 不是终端就不弹菜单，直接按参数走，旧行为不变）:
 #      sudo bash install-telemt.sh --yes --port 8443 --mode secure
@@ -22,6 +22,7 @@
 #
 #  装完多一个快捷命令（--no-helper 关掉）:
 #      mtp status   运行状态     mtp link    接入信息（链接地址 / 服务器 / 端口 / secret）
+#      mtp doctor   只读自检（地址是否内网 / API 是否外露 / 到 Telegram 的出站）
 #      mtp port N   改端口       mtp secret  换 secret
 #      mtp start|stop|restart|logs           mtp uninstall [--purge]
 #      多实例用 -s 指定：mtp status -s telemt2
@@ -32,6 +33,8 @@
 #            --quota-gb --quota-period --up-mbps --down-mbps --no-limits --api-port --no-api
 #            --new-secret
 #            --service --run-user --prefix --no-systemd --binary --dry-run --yes
+#            --public-host 默认 auto：向几个地址回显服务要公网地址（网卡上的内网地址不能当接入
+#            地址用）；探不到会明确报错/追问，不会留下连不上的链接；纯内网自用可 --public-host none
 #            （完整说明见仓库 README 的「安装器的全部选项」）
 # ============================================================================
 set -uo pipefail
@@ -114,6 +117,71 @@ gsec()  { [ "$YES" = yes ] && return 0   # --yes / 非终端下不打分组线�
 warn()  { printf "  %s%s 警告: %s%s\n" "$C_Y" "$S_WARN" "$*" "$C_0" >&2; }
 die()   { printf "%s%s 错误: %s%s\n" "$C_R" "$S_NO" "$*" "$C_0" >&2; exit 1; }
 die_two_actions() { die "只能选一个动作（--uninstall / --change-port / --rotate-secret / --show-info 互斥）"; }
+
+# 「客户端要连的地址」这件事上，网卡地址 ≠ 公网地址。云上很常见的形状是网卡上只有
+# 10.x / 172.16-31.x / 192.168.x，公网 IP 走 1:1 NAT：`ip route get … src` 探到的是内网那个，
+# 写进接入链接里客户端永远连不上 —— 而 --yes 那条一行命令路径连问都不问（v1.0.10 之前就这样）。
+# 所以下面先把「客户端连不到的地址」分出来，再向外部回显服务要真正的公网地址。
+looks_like_ipv4() {  # 纯 shell 校验点分四段且每段 ≤255：不调 awk（更不用区间表达式），不起子进程
+  local s=${1:-} p n=0
+  case "$s" in ''|*[!0-9.]*|*..*|.*) return 1 ;; esac
+  for p in ${s//./ }; do
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$p" -le 255 ] || return 1
+    n=$((n+1))
+  done
+  [ "$n" = 4 ]
+}
+
+is_private_addr() {  # 私网 / 回环 / CGNAT / 链路本地 / 带冒号（当 IPv6 处理）/ 空 → 0
+  case ${1:-} in
+    '') return 0 ;;
+    127.*|10.*|192.168.*|169.254.*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*) return 0 ;;  # 100.64.0.0/10
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;                          # 172.16.0.0/12
+    *[:]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 问几个「把你自己的地址回显给你」的服务，取出现次数最多的那个（机器多出口时可能不一致）。
+# 顺序问（不并发，避免在只允许少量并发出站的小机器上互相挤）、强制 -4、`--noproxy '*'`
+# （机器上留着 http_proxy 指向代理自身时，探测不能再去走那个代理，否则自己连自己）。
+# 计数是手写的：这里开着 pipefail，`sort | uniq -c | sort -rn | head -1` 里 head 提前关管道
+# 会让上游 sort 退 141，整条判定被误判成失败 —— 本项目在 v1.0.6 就为这事栽过一次。
+probe_public_ip() {  # 结果写进 PUB_IP（探不到=空）/ PUB_IP_WHY / PUB_IP_TRYS
+  local url out ip c d k best='' bestn=0 tie=no nt=0
+  PUB_IP=''; PUB_IP_WHY=''; PUB_IP_TRYS=''
+  for url in 'https://1.1.1.1/cdn-cgi/trace' 'https://api.ip.sb/ip' 'https://ipinfo.io/ip' \
+             'https://ifconfig.me/ip'; do
+    out=$(curl -4 -fsS --noproxy '*' --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
+    [ -n "$out" ] || continue
+    case $url in
+      */cdn-cgi/trace) ip=$(printf '%s' "$out" | sed -n 's/^ip=\([0-9.]*\).*/\1/p') ;;
+      *)               ip=$(printf '%s' "$out" | tr -dc '0-9.') ;;
+    esac
+    looks_like_ipv4 "${ip:-}" || continue
+    PUB_IP_TRYS="$PUB_IP_TRYS $ip"
+    # 已经有两家一致就够用了，不必把四个源都等完（最坏情况是 4×6 秒）
+    bestn=0; tie=no; best=''
+    for c in $PUB_IP_TRYS; do
+      k=0
+      for d in $PUB_IP_TRYS; do [ "$c" = "$d" ] && k=$((k+1)); done
+      if [ "$k" -gt "$bestn" ]; then best=$c; bestn=$k; tie=no
+      elif [ "$k" = "$bestn" ] && [ "$c" != "$best" ]; then tie=yes
+      fi
+    done
+    [ "$bestn" -ge 2 ] && break
+  done
+  for c in $PUB_IP_TRYS; do nt=$((nt+1)); done
+  if [ "$tie" = yes ]; then
+    # 并列 = 这台机器可能有多出口/ECMP，猜哪个都可能错，宁可回去问人
+    PUB_IP=''; PUB_IP_WHY="几个回显服务给出的地址不一致（$PUB_IP_TRYS）"
+  else
+    PUB_IP=$best
+    [ -n "$best" ] && PUB_IP_WHY="$bestn/$nt 个回显服务一致"
+  fi
+}
 
 # 控制 API 的 /v1/health 返回 200 多字符的 JSON，直接甩在屏幕上会把终端折行、把日志冲乱。
 # 这里折成一行：只留「结论 + 三个关键字段」。判据用 case + sed，不用 awk 区间表达式
@@ -830,12 +898,83 @@ health_summary() {  # health_summary <json> → 一行结论
   printf '）'
 }
 
+# 下面三个 helper 与安装器正文里的那份是同一套逻辑（这里是独立脚本，不能去 source 安装器正文）。
+# 改一处记得改两处。
+looks_like_ipv4() {  # 纯 shell 校验点分四段且每段 ≤255
+  local s=${1:-} p n=0
+  case "$s" in ''|*[!0-9.]*|*..*|.*) return 1 ;; esac
+  for p in ${s//./ }; do
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$p" -le 255 ] || return 1
+    n=$((n+1))
+  done
+  [ "$n" = 4 ]
+}
+
+is_private_addr() {  # 私网 / 回环 / CGNAT / 链路本地 / 带冒号 / 空 → 0（客户端从公网连不到）
+  case ${1:-} in
+    '') return 0 ;;
+    127.*|10.*|192.168.*|169.254.*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*) return 0 ;;  # 100.64.0.0/10
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;                          # 172.16.0.0/12
+    *[:]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 在听 / 没在听 / 说不准。三档不能压成两档：Alpine 那种没装 iproute2 的机器上，
+# 「检测不了」显示成「没在听」会让人去查一个根本不存在的问题。
+# 匹配一律先收进变量：`ss … | grep -q` 里 grep 命中就关管道，生产端吃 SIGPIPE 退 141，
+# 本命令开头开了 pipefail，会把「匹配成功」判成失败（v1.0.6 的教训）。
+listen_state() {  # listen_state <端口> → 是 / 否 / 未知（原因）
+  local port=$1 out=''
+  if command -v ss >/dev/null 2>&1; then
+    out=$(ss -Htln "( sport = :$port )" 2>/dev/null || true)
+    case $out in *":$port "*) printf '是' ;; *) printf '否' ;; esac
+  elif command -v netstat >/dev/null 2>&1; then
+    out=$(netstat -tln 2>/dev/null || true)
+    if [ -z "$out" ]; then
+      printf '未知（netstat 没有吐出任何内容）'
+    elif grep -qE "[:.]$port[[:space:]]" <<<"$out"; then
+      printf '是'
+    else
+      printf '否'
+    fi
+  elif timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+    printf '是'
+  else
+    printf '未知（本机没有 ss/netstat）'
+  fi
+}
+
+# 与安装器正文里的 conf_get 同一份逻辑（这里不能去 source 安装器：那份带 28MB 负载和全局副作用）。
+# 必须按「表」取键：配置里 `port` 出现在 [server] 和 [server.api] 两处，裸 grep 第一个命中
+# 取到的可能是 API 端口，于是自检会把端口说错 —— 这一点比"少打印一格"严重得多。
+conf_get() {  # conf_get <文件> <表名> <键> → 值（去掉引号）；找不到时退出码非 0
+  local want=$1 key=$2
+  awk -v want="$want" -v key="$key" '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[/ { t = $0; gsub(/[[:space:]\[\]]/, "", t); in_t = (t == want); next }
+    in_t && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+      v = $0
+      sub(/^[^=]*=[[:space:]]*/, "", v)
+      sub(/[[:space:]]*(#.*)?$/, "", v)
+      gsub(/^"|"$/, "", v)
+      print v; found = 1; exit
+    }
+    END { exit !found }
+  ' "$3" 2>/dev/null
+}
+
 usage() {
   cat <<'U'
 用法: mtp [-s 服务名] <命令> [参数]
 
   status              运行状态：active/自启/重启次数/端口/健康检查 + 接入信息
   link                接入信息四行（链接地址 / 服务器 / 端口 / secret）
+  doctor [--tg-all]   只读自检：服务与配置、"无 TLS"的三条证据、接入地址是不是内网地址、
+                      控制 API 有没有绑到公网、以及这台机器到 Telegram 的出站通不通
+                      （默认只探 12 个 Telegram 目标，--tg-all 全探；什么都不改）
   port <新端口>       改监听端口（secret 与其它设置不动）
   secret              换新 secret（旧链接作废，会先问你一句）
   start | stop | restart
@@ -896,32 +1035,8 @@ case "$cmd" in
     fi
     port=$(printf '%s\n' "$info" | sed -n 's/^  端口[[:space:]]*//p' | head -1 | tr -d ' ')
     if [ -n "$port" ]; then
-      # 与安装器同款三档探测：ss → netstat → 真连一次 TCP。Alpine 等精简系统默认没有
-      # iproute2，这时要说「未知」，不能把检测不了显示成「没在听」
-      # 与安装器同款三档探测：ss → netstat → 真连一次 TCP。Alpine 等精简系统默认没有
-      # iproute2，这时要说「未知」，不能把检测不了显示成「没在听」
-      # 匹配一律先收进变量再做：`ss … | grep -q` 里 grep 命中就关管道，生产端吃 SIGPIPE 退 141，
-      # 本命令开头开了 pipefail，会把「匹配成功」判成失败 —— 在听被显示成「监听: 否」
-      # （这里在 case 分支里，不在函数里，所以不能用 local）
-      out=''
-      if command -v ss >/dev/null 2>&1; then
-        out=$(ss -Htln "( sport = :$port )" 2>/dev/null || true)
-        case $out in *":$port "*) lst=是 ;; *) lst=否 ;; esac
-      elif command -v netstat >/dev/null 2>&1; then
-        out=$(netstat -tln 2>/dev/null || true)
-        if [ -z "$out" ]; then
-          lst='未知（netstat 没有吐出任何内容）'
-        elif grep -qE "[:.]$port[[:space:]]" <<<"$out"; then
-          lst=是
-        else
-          lst=否
-        fi
-      elif timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
-        lst=是
-      else
-        lst='未知（本机没有 ss/netstat）'
-      fi
-      printf '  端口       %s  监听: %s\n' "$port" "$lst"
+      # 三档探测（ss → netstat → 真连一次 TCP）在 listen_state 里，doctor 用的是同一份
+      printf '  端口       %s  监听: %s\n' "$port" "$(listen_state "$port")"
     fi
     if [ -n "${api:-}" ] && [ -f "$api" ]; then
       a=$(awk '/^[[:space:]]*\[server\.api\]/{f=1;next} /^[[:space:]]*\[/{f=0} f && /^[[:space:]]*listen/{print}' "$api" \
@@ -954,6 +1069,174 @@ case "$cmd" in
   uninstall)
     run --uninstall "$@"
     ;;
+  doctor)
+    # 只读自检：什么都不改（只在 /tmp 下建探测用的临时目录）。目标是让人敲一条命令就能把
+    # 「装没装好、地址填对没、是不是真的没有 TLS、出站通不通」四件事看清楚 —— 所以每一项
+    # 都打印判据本身，而不是只打印「正常」。参考实现的样式（[INFO]/逐项回显）借了，
+    # 它那些危险动作（kill 占端口的进程、apt update、把明文拉回来的文件当密钥）一个都没借。
+    tg_all=no
+    case "${1:-}" in --tg-all) tg_all=yes ;; esac
+    dn=0
+    warn_line() { printf '  注意       %s\n' "$*"; dn=$((dn+1)); }
+
+    # 配置路径：优先单元文件里 ExecStart 指的那份（隔离安装也在里面），没有单元再按约定推
+    conf=$(sed -n 's|^ExecStart=.*run \([^ ]*\.toml\).*|\1|p' "/etc/systemd/system/$svc.service" 2>/dev/null | head -1)
+    [ -n "$conf" ] && [ -f "$conf" ] || conf="$PREFIX/etc/$svc/$svc.toml"
+    printf '=== 1. 这台机器 ===\n'
+    os=$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-未知}")
+    printf '  系统       %s\n' "${os:-未知}"
+    printf '  内核/架构  %s %s\n' "$(uname -r)" "$(uname -m)"
+    if command -v awk >/dev/null 2>&1; then
+      awkv=$({ awk -W version 2>&1 || awk --version 2>&1; } | head -1 | cut -d, -f1 | cut -c1-30)
+      # 这里故意用区间表达式当「探针」：探出来的结果只影响这一行怎么打印，
+      # 不参与任何判断逻辑（本脚本读配置一律不用区间表达式，Debian 12 的老 mawk 不认它）
+      if printf 'aaaaaaaaaa\n' | awk '/a{10}/{f=1} END{exit !f}' 2>/dev/null; then
+        awkp='支持区间表达式'
+      else
+        awkp='不支持区间表达式（本项目不依赖它，v1.0.8 起改用长度判定）'
+      fi
+      printf '  awk        %s（%s） %s\n' "$(command -v awk)" "${awkv:-版本未知}" "$awkp"
+    else
+      warn_line '这台机器上没有 awk：安装器读配置会明确报错，不会静默换密钥，但装上 gawk 或 mawk 更省事'
+    fi
+
+    printf '\n=== 2. 服务 ===\n'
+    printf '  实例       %s\n' "$svc"
+    printf '  配置       %s\n' "$conf"
+    if [ ! -f "$conf" ]; then
+      warn_line "配置文件读不出来（$conf）：这个实例可能没装，或者 --prefix/--service 不对"
+      printf '\n自检结束：%s 项需要处理（上面标了「注意」的）\n' "$dn"
+      exit 1
+    fi
+    printf '  权限/归属  %s\n' "$(stat -c '%a %U:%G' "$conf" 2>/dev/null || true)"
+    [ "$(stat -c%a "$conf" 2>/dev/null || true)" = 640 ] \
+      || warn_line "配置权限不是 0640（现在是 $(stat -c%a "$conf" 2>/dev/null || echo 未知)）：secret 可能被本机其它用户读到"
+    if [ -f "/etc/systemd/system/$svc.service" ]; then
+      printf '  状态       %s   开机自启 %s   重启次数 %s\n' \
+        "$(systemctl is-active "$svc" 2>/dev/null || true)" \
+        "$(systemctl is-enabled "$svc" 2>/dev/null || true)" \
+        "$(systemctl show "$svc" -p NRestarts --value 2>/dev/null || true)"
+      [ "$(systemctl is-active "$svc" 2>/dev/null || true)" = active ] \
+        || warn_line '服务不是 active：mtp logs 看原因'
+    else
+      warn_line '没有 systemd 单元（这台机器上是 --no-systemd 装的？重启/自启交给你自己管）'
+    fi
+    exe=$(sed -n 's|^ExecStart=\([^ ]*\).*|\1|p' "/etc/systemd/system/$svc.service" 2>/dev/null | head -1)
+    [ -n "$exe" ] && [ -x "$exe" ] && printf '  版本       %s\n' "$("$exe" --version 2>/dev/null | head -1)"
+
+    printf '\n=== 3. 「无 TLS」的三条证据（从写好的配置里读）===\n'
+    for k in tls mask tls_emulation; do
+      case "$k" in
+        tls) want=general.modes ;;
+        *)   want=censorship ;;
+      esac
+      v=$(conf_get "$want" "$k" "$conf" 2>/dev/null || true)
+      case "${v:-}" in
+        false) printf '  %-14s false\n' "$k =" ;;
+        true)  printf '  %-14s %s\n' "$k =" "$v"; warn_line "$k 被改成了 true：这台机器已经在做 TLS/fake TLS 外观，不再是本项目承诺的行为" ;;
+        *)     printf '  %-14s %s\n' "$k =" "${v:-读不到}"; warn_line "读不到 $k 这一项（$want 表里）：配置可能被手改坏，或者不是本安装器写的" ;;
+      esac
+    done
+    mp=$(conf_get general use_middle_proxy "$conf" 2>/dev/null || true)
+    # true/false 都不是毛病：安装时探 Telegram middle-end(8888) 可达就是 true，被机房过滤
+    # 回退 Direct 直连就是 false。这里只报事实，读不到才说明配置被改坏。
+    printf '  %-14s %s（装机时探测 8888 可达性的结果，true/false 都正常）\n' 'use_middle_proxy =' "${mp:-读不到}"
+    case "${mp:-}" in true|false) : ;; *) warn_line '读不到 use_middle_proxy：配置可能被手改坏，或者不是本安装器写的' ;; esac
+
+    printf '\n=== 4. 接入地址 ===\n'
+    host=$(conf_get general.links public_host "$conf" 2>/dev/null || true)
+    lip=$(conf_get server.listeners ip "$conf" 2>/dev/null || true)
+    port=$(conf_get server port "$conf" 2>/dev/null || true)
+    shown=$host
+    if [ -n "$host" ] && ! looks_like_ipv4 "$host"; then
+      rip=$(getent hosts "$host" 2>/dev/null | awk '{print $1; exit}')
+      [ -n "$rip" ] && shown="$host（解析到 $rip）"
+      host=${rip:-$host}
+    fi
+    printf '  接入地址   %s\n' "${shown:-没配}"
+    if [ -z "$host" ]; then
+      warn_line '配置里没有 public_host：接入链接会缺地址，重跑安装命令带 --public-host <地址>'
+    elif looks_like_ipv4 "$host" && is_private_addr "$host"; then
+      warn_line "接入地址 $host 是内网/回环地址：只有能路由到它的那台客户端连得上。云主机上一般应填公网 IP 或域名"
+    fi
+    lst=$(listen_state "${port:-0}")
+    printf '  监听       %s:%s（本机探测：%s）\n' "${lip:-未配}" "${port:-?}" "$lst"
+    [ "$lst" = 是 ] || warn_line "端口 ${port:-?} 没在听或测不出来：先 mtp logs"
+    printf '  放行       云主机还要在安全组/防火墙放行 %s/tcp（这一步在云上做，本机看不出来）\n' "${port:-?}"
+
+    printf '\n=== 5. 控制 API ===\n'
+    api_on=$(conf_get server.api enabled "$conf" 2>/dev/null || true)
+    apil=$(conf_get server.api listen "$conf" 2>/dev/null || true)
+    if [ "$api_on" != true ] || [ -z "$apil" ]; then
+      printf '  没启用（想开就重跑安装命令带 --api-port 9091）\n'
+    else
+      ah=${apil%:*}; ap=${apil##*:}
+      case "$ah" in
+        127.0.0.1|localhost|::1) printf '  监听       %s（只在本机，正常）\n' "$apil" ;;
+        *) warn_line "控制 API 绑在 $ah —— 承诺只监听 127.0.0.1，现在它可能对外暴露（重跑安装命令带 --api-port $ap 改回来）" ;;
+      esac
+      [ -z "$ap" ] || [ "$ap" != "$port" ] || warn_line "控制 API 与代理端口同为 $ap：两者会抢同一个端口"
+      printf '  健康检查   %s\n' "$(health_summary "$(curl -s --max-time 5 "http://127.0.0.1:$ap/v1/health" || true)")"
+      nu=$(awk 'BEGIN{f=0} index($0,"[access.users]")==1{f=1;next} /^[[:space:]]*\[/{f=0} f' "$conf" 2>/dev/null \
+            | awk -F'"' '/^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"/{ if (length($2)==32) n++ } END{print n+0}')
+      printf '  用户数     %s\n' "${nu:-0}"
+      [ "${nu:-0}" = 0 ] && warn_line '配置里 [access.users] 没有 32 位十六进制的密钥：这代理没有可用用户'
+    fi
+
+    printf '\n=== 6. 这台机器到 Telegram 的出站 ===\n'
+    if ! command -v curl >/dev/null 2>&1; then
+      warn_line '本机没有 curl，这一段跳过（拿不到 Telegram 的官方目标列表）'
+    else
+      tg=$(curl -4 -fsSL --noproxy '*' --connect-timeout 4 --max-time 12 \
+             https://core.telegram.org/getProxyConfig 2>/dev/null \
+           | awk '/^proxy_for/ { t=$NF; sub(/;$/, "", t); if (t ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) print t }' \
+           | sort -u)
+      tg_n=$(printf '%s\n' "$tg" | grep -c . || true)
+      if [ "$tg_n" = 0 ]; then
+        warn_line '拿不到 Telegram 的官方目标列表（core.telegram.org 不通）：这台机器的出站本身可能就有问题'
+      else
+        pick=$tg
+        [ "$tg_all" = yes ] || pick=$(printf '%s\n' "$tg" | sed -n '1,12p')
+        tn=0; pn=0
+        for t in $pick; do pn=$((pn+1)); done
+        tmpd=$(mktemp -d)
+        # 并发探 TCP（只建连接不发业务数据）：后台任务各写一个结果文件，最后统计。
+        # 不用 `printf | grep -q`，也不在这里挂管道，pipefail 下都容易自己骗自己。
+        for t in $pick; do
+          tn=$((tn+1))
+          ( if timeout 3 bash -c "exec 3<>/dev/tcp/${t%%:*}/${t##*:}" 2>/dev/null
+            then printf 'ok %s\n' "$t" > "$tmpd/$tn"
+            else printf 'no %s\n' "$t" > "$tmpd/$tn"; fi ) &
+        done
+        wait
+        n_ok=0; n_no=0; bad=''
+        for f in "$tmpd"/*; do
+          [ -f "$f" ] || continue
+          r=$(cut -d' ' -f1 "$f" 2>/dev/null || true)
+          if [ "$r" = ok ]; then n_ok=$((n_ok+1)); else n_no=$((n_no+1)); bad="$bad $(cut -d' ' -f2 "$f" 2>/dev/null || true)"; fi
+        done
+        rm -rf "$tmpd"
+        printf '  探测       %s 个目标（官方列表共 %s 个）：可达 %s / 不可达 %s\n' "$pn" "$tg_n" "$n_ok" "$n_no"
+        [ "$n_no" = 0 ] || printf '  不可达的   %s\n' "$(printf '%s' $bad | tr ' ' '\n' | head -6 | tr '\n' ' ')"
+        printf '  说明       这一段走 HTTPS 去 core.telegram.org 取目标列表，跟本代理有没有 TLS 无关；\n'
+        printf '             少量目标连不上通常是本机被按 IP 过滤，代理还能用；整段都连不上才要查出站。\n'
+        if [ "$n_ok" = 0 ]; then
+          warn_line "官方目标 $pn 个全部连不上：这台机器的出站大概率被限制（换机房或查路由），代理本身可能没坏"
+        elif [ "$n_no" != 0 ]; then
+          printf '  提示       部分不可达属常见现象；若客户端也连不上，重点查本机出站与安全组\n'
+        fi
+      fi
+    fi
+
+    printf '\n=== 7. 接入信息（与 mtp link 完全一致）===\n'
+    run --show-info || warn_line '接入信息读不出来（上面第 3 节的原因多半就是根子）'
+    printf '\n'
+    if [ "$dn" = 0 ]; then
+      printf '自检结束：没有需要处理的问题（什么都没改动）\n'
+    else
+      printf '自检结束：%s 项需要处理（见上面标「注意」的行；本次运行什么都没改动）\n' "$dn"
+    fi
+    ;;
   -h|--help|help)
     usage
     ;;
@@ -977,16 +1260,20 @@ HELP
   # 所以最后必须显式确认东西真的在，别让用户以为有 mtp 命令。
   [ -x "$HELPER" ] && [ -f "$STORED" ] \
     || { warn '快捷命令没能生成（安装本身已完成，但 mtp 命令不可用，原因见上）'; return 0; }
-  note "快捷命令 $HELPER（mtp status / mtp link / mtp port <端口> / mtp secret）"
+  note "快捷命令 $HELPER（mtp status / mtp link / mtp doctor / mtp port <端口> / mtp secret）"
 }
 
 # -------------------------------------------------------------------- 动作 --
 [ "$(id -u)" = "0" ] || die "需要 root（sudo bash $0）"
 
 menu_pick_action() {
-  local in installed st auto port n inst menu_def
+  local in installed st auto port n inst menu_def m_tip helper
   installed='未安装'
   [ -f "$CONF" ] && installed='已安装'
+  # 还没装的时候 3/4/5 根本无从下手（没有配置可改），与其让人选了吃一句报错，
+  # 不如在菜单上就写清楚。参考脚本给不支持的架构打「[不支持当前架构]」，借这个意思。
+  m_tip=''
+  [ -f "$CONF" ] || m_tip='　（还没装）'
   # 状态/端口从现成的地方读（单元 + 配置文件）。读不出来就整格不显示：
   # 菜单是给人看一眼「现在装的是什么」的，不能因为探测失败就报错或卡住。
   st=''; auto=''; port=''
@@ -1021,13 +1308,14 @@ EOF
     cat <<EOF
   1) 安装 / 重新配置     改限速/配额/模式也走这里，secret 自动沿用
   2) 卸载                默认连配置与数据一起删，会再问一句
-  3) 修改端口            secret 与其它设置不动
-  4) 修改 secret         端口与其它设置不动（旧链接作废）
-  5) 看接入信息          链接地址 / 服务器 / 端口 / secret
+  3) 修改端口            secret 与其它设置不动$m_tip
+  4) 修改 secret         端口与其它设置不动（旧链接作废）$m_tip
+  5) 看接入信息          链接地址 / 服务器 / 端口 / secret$m_tip
+  6) 自检                只读体检：服务/配置/是不是真没有 TLS/地址是否内网/到 Telegram 的出站
   0) 退出                不做任何改动
 EOF
     [ "$YES" != yes ] && printf '  %s%s%s\n' "$C_D" "$RULE" "$C_0"
-    printf '  运行状态之类的快捷命令：mtp status、mtp link、mtp logs\n'
+    printf '  运行状态之类的快捷命令：mtp status、mtp link、mtp doctor、mtp logs\n'
   }
   menu_print
   # 默认值 = 屏幕上打印的那个数：没装过 → 1（安装）；已装 → 5（只看接入信息）。
@@ -1044,8 +1332,16 @@ EOF
       3)  ACTION=change-port; return ;;
       4)  ACTION=rotate-secret; return ;;
       5)  ACTION=show-info; return ;;
+      6)  # 自检交给生成的 mtp 快捷命令做：它是「读现成状态」的那一侧，逻辑不用重写一遍。
+          # 快捷命令还没生成（从没装过，或被人删了）就明说，不假装体检过了。
+          helper="$PREFIX/usr/local/bin/mtp"
+          if [ -x "$helper" ]; then
+            "$helper" -s "$SERVICE" doctor
+            exit $?
+          fi
+          warn "还没装过（$helper 不在），先选 1 安装"; continue ;;
       0|q|Q|quit|exit) echo '未做任何改动'; exit 0 ;;
-      *) warn '请输入 1-5 或 0（输 ? 重看菜单）'; continue ;;
+      *) warn '请输入 1-6 或 0（输 ? 重看菜单）'; continue ;;
     esac
   done
 }
@@ -1094,8 +1390,11 @@ H_USER='只是配置文件里的键名，客户端不会用到它。限速/配�
 H_SECRET='选 no = 随机生成一把（推荐，够用）。选 yes = 你自己给，必须正好 32 位十六进制，
   常用于把旧密钥原样迁到新机器。这 32 位才是访问凭据：客户端里填的就是它，泄露等于把代理交出去'
 H_HEX='正好 32 位十六进制（0-9a-f，大小写都行）。自己生成一份：od -An -tx1 -N16 /dev/urandom | tr -d " \n"'
-H_HOST='打印进链接里给客户端填的地址，本机探测到的值一般就是对的。有域名填域名（IP 变了不必改链接），
-  纯 IP 也行。这一项只影响打印出来的链接长什么样，填错了服务照样起，装完用 mtp link 复核即可'
+H_HOST='打印进链接里给客户端填的地址，必须是客户端真能连到的地址：云主机上一般填公网 IP 或域名。
+网卡上的地址不等于公网地址 —— 很多云上网卡只有 10.x/172.x/192.168.x，公网 IP 走 NAT，这时候
+填内网地址就是「装好了但谁都连不上」。安装器会先向几个回显服务要公网地址，拿不到会明确问你，
+不再拿内网地址糊过去。装完想复查用 mtp doctor（它会明确告警「接入地址是内网地址」）。
+  有域名填域名更好（IP 变了不必改链接），纯 IP 也行。这一项只影响打印出来的链接长什么样，填错了服务照样起，装完用 mtp link 复核即可'
 H_LIMITS='给这个用户加并发/来源 IP/流量配额/带宽上限，写进 [access.user_*] 表。
   只给自己用可以全不设；要借给别人就用它兜着（至少设来源 IP 数 + 限速）。装完也能改：
   重跑那一行安装命令带上对应参数（secret 会自动沿用）'
@@ -1248,10 +1547,48 @@ fi
 [ "$SECRET" = "auto" ] && SECRET=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
 
 gsec '客户端地址'
+# 取值顺序：命令行 --public-host > 旧配置里沿用的（上面 INHERITED 那段已经做过）> 探测 > 问。
+# 探测这一步是 v1.0.10 重写的：以前只取 `ip route get` 的 src（=出口网卡地址），网卡上只有
+# 内网 IP 的云主机就会把 10.x 当接入地址写出去，链接天生连不上，而 --yes 连问都不问。
+NIC_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
 if [ "$PUBLIC_HOST" = "auto" ]; then
-  DETECTED=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
-  [ -z "$DETECTED" ] && DETECTED=$(curl -4 -fsS --max-time 8 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
-  PUBLIC_HOST=${DETECTED:-127.0.0.1}
+  probe_public_ip
+  if [ -n "$PUB_IP" ]; then
+    PUBLIC_HOST=$PUB_IP
+    note "探测到公网地址 $PUBLIC_HOST（$PUB_IP_WHY）"
+    if [ -n "$NIC_IP" ] && is_private_addr "$NIC_IP"; then
+      note "网卡上是内网地址 $NIC_IP（云主机 NAT 后常见），它不能当接入地址，已改用回显服务探到的公网地址"
+    fi
+  elif [ -n "$NIC_IP" ] && ! is_private_addr "$NIC_IP"; then
+    PUBLIC_HOST=$NIC_IP          # 网卡上直接就是公网 IP（不少境外 VPS 如此），不必依赖外部服务
+    note "用网卡上的公网地址 $PUBLIC_HOST"
+  elif [ "$YES" = yes ]; then
+    die "探不到这台机器的公网地址（回显服务不可达，网卡上只有内网地址${NIC_IP:+ $NIC_IP}）。接入链接里的地址必须是客户端真能连到的地址，不敢拿内网地址糊弄过去。重跑并显式指定：--public-host <公网 IP 或域名>；完全不想探测就 --public-host none；装好后用 mtp doctor 也能复查"
+  else
+    warn "这台机器探测不到公网地址（回显服务不可达，网卡上只有内网地址${NIC_IP:+ $NIC_IP}）"
+    note '接入链接里的地址必须是客户端真能连到的：填内网地址 = 装完连不上，所以这一项不能空着'
+    PUBLIC_HOST=''; tries=0
+    while :; do
+      ask PUBLIC_HOST '客户端要连的地址（公网 IP 或域名，不能留空）' '' '' "$H_HOST"
+      [ -n "$PUBLIC_HOST" ] && break
+      tries=$((tries+1))
+      # 非交互（stdin 是管道且已结束）时 ask 会立刻拿默认值返回，这里不拦就是死循环：
+      # 空回车两次仍没值就明确报错退出，并告诉人补救参数
+      [ "$tries" -lt 2 ] || die '必须给出客户端能连到的地址：重跑并带 --public-host <公网 IP 或域名>（纯内网自用可 --public-host none）'
+      warn '这一项不能留空'
+    done
+  fi
+fi
+# --public-host none：明确「别探测、就按本机回环填」。给纯内网机器与离线环境用，
+# 否则那台机器上每次都要白等十几个 curl 超时（回显服务全不可达时最坏要等近一分钟）。
+if [ "$PUBLIC_HOST" = none ]; then
+  PUBLIC_HOST=127.0.0.1
+  note '按要求跳过公网地址探测，接入地址填 127.0.0.1（只有自己登上这台机器才连得上，纯内网自用才行）'
+fi
+# 内网地址不当错误拦掉：有人确实只给同一内网的客户端用。但必须说明白后果。
+if looks_like_ipv4 "$PUBLIC_HOST" && is_private_addr "$PUBLIC_HOST"; then
+  warn "客户端地址 $PUBLIC_HOST 是内网/回环地址：只有能路由到这台机器内网的那个范围里的客户端连得上"
+  note '云主机上一般应该填公网 IP 或域名；想改就重跑安装命令带 --public-host <地址>'
 fi
 # 这一问始终问（重新配置时默认值就是上面沿用到的旧地址）：以前只在 auto 时问，
 # 于是重配置的人根本没法在屏幕上改这一项
@@ -1719,6 +2056,7 @@ printf '  日常就用这台机器上的 mtp：\n'
 cat <<EOF
     mtp status            运行状态 + 接入信息
     mtp link              只看接入信息这四行
+    mtp doctor            只读自检：地址是不是内网、API 有没有外露、到 Telegram 通不通
     mtp port 9443         改端口（secret 不变）
     mtp secret            换 secret（旧链接作废）
     mtp logs / mtp restart / mtp stop / mtp start

@@ -8,11 +8,13 @@
 #   curl -fsSL https://github.com/ekkohy/mtp-proxy-telemt/releases/latest/download/mtp-proxy-install.sh \
 #     | sudo bash -s -- --port 20123 --down-mbps 30 --max-ips 5
 #
-# 有终端时它会先弹一个管理菜单：1 安装/重新配置、2 卸载、3 改端口、4 改 secret、5 看接入信息。
+# 有终端时它会先弹一个管理菜单：1 安装/重新配置、2 卸载、3 改端口、4 改 secret、5 看接入信息、
+# 6 自检（只读体检：地址是不是内网、控制 API 有没有外露、这台机器到 Telegram 通不通）。
 # 装完系统里多一个快捷命令，日常不用记路径也不用翻配置文件：
 #
 #   mtp status            运行状态（含监听、健康检查、接入信息）
 #   mtp link              只看接入信息四行：链接地址 / 服务器 / 端口 / secret
+#   mtp doctor            只读自检：地址是否内网 / API 是否外露 / 到 Telegram 的出站
 #   mtp port 9443         改端口（secret 不变）        mtp secret   换 secret
 #   mtp logs / mtp start / mtp stop / mtp restart      mtp uninstall [--purge]
 #
@@ -56,7 +58,7 @@ for _a in "$@"; do
       echo '      --yes 非交互（不弹菜单）   --dry-run 只看摘要不落盘'
       echo '动作参数（不给就是安装；给了就不弹菜单）：--uninstall --change-port <端口> --rotate-secret --show-info'
       echo '卸载：默认全删（单元/二进制/配置/数据/账号/命令），只拆服务保留配置与数据用 --keep-data'
-      echo '装完的日常快捷命令：mtp status｜mtp link｜mtp port <端口>｜mtp secret｜mtp logs｜mtp uninstall'
+      echo '装完的日常快捷命令：mtp status｜mtp link｜mtp doctor｜mtp port <端口>｜mtp secret｜mtp logs｜mtp uninstall'
       exit 0 ;;
   esac
 done
